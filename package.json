@@ -11,6 +11,16 @@
     "qvane": "./dist/cli/index.js",
     "quotavane": "./dist/cli/index.js"
   },
+  "exports": {
+    "./plugin": {
+      "types": "./dist/plugin/opencode.d.ts",
+      "default": "./dist/plugin/opencode.js"
+    },
+    "./tui": {
+      "types": "./dist/plugin/opencode.d.ts",
+      "default": "./dist/plugin/opencode.js"
+    }
+  },
   "imports": {
     "#core/*.js": {
       "types": "./dist/core/*.d.ts",
@@ -19,6 +29,14 @@
     "#cli/*.js": {
       "types": "./dist/cli/*.d.ts",
       "default": "./dist/cli/*.js"
+    },
+    "#plugin/*.js": {
+      "types": "./dist/plugin/*.d.ts",
+      "default": "./dist/plugin/*.js"
+    },
+    "#serve/*.js": {
+      "types": "./dist/serve/*.d.ts",
+      "default": "./dist/serve/*.js"
     }
   },
   "files": [

@@ -11,6 +11,8 @@ export const DEFAULT_WARN_THRESHOLD_PCT = 15;
 export const DEFAULT_CPA_URL = "http://127.0.0.1:8317";
 export const DEFAULT_OPENROUTER_URL = "https://openrouter.ai";
 export const DEFAULT_DEEPSEEK_URL = "https://api.deepseek.com";
+export const DEFAULT_SERVE_HOST = "127.0.0.1";
+export const DEFAULT_SERVE_PORT = 29390;
 
 export type HealthLevel = "ok" | "warn" | "dead" | "error";
 
@@ -153,6 +155,7 @@ export interface QvaneConfig {
   configVersion: typeof CONFIG_VERSION;
   cooldownSeconds: number;
   warnThresholdPct: number;
+  serveReadOnlyToken?: string;
   sources: {
     cliproxyapi: CliProxyApiSourceConfig[];
     openrouter?: OpenRouterSourceConfig;

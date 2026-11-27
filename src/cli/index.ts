@@ -26,11 +26,14 @@ import {
   DEFAULT_CPA_URL,
   DEFAULT_DEEPSEEK_URL,
   DEFAULT_OPENROUTER_URL,
+  DEFAULT_SERVE_HOST,
+  DEFAULT_SERVE_PORT,
   DEFAULT_WARN_THRESHOLD_PCT,
   EXTERNAL_TIMEOUT_MS,
   LOCAL_TIMEOUT_MS,
   type QvaneConfig,
 } from "../core/types.js";
+import { startServeServer } from "../serve/server.js";
 import {
   renderAll,
   renderDefault,
@@ -56,6 +59,7 @@ const SECRET_FLAG_PREFIXES = [
   "--secret",
   "--secret-key",
   "--token",
+  "--serve-token",
   "--management-key",
   "--cpa-key",
   "--openrouter-key",
@@ -70,7 +74,7 @@ function isSecretFlag(arg: string): boolean {
 }
 
 interface ParsedArgs {
-  command: "default" | "init" | "doctor" | "help" | "version";
+  command: "default" | "init" | "doctor" | "serve" | "help" | "version";
   all: boolean;
   refresh: boolean;
   reveal: boolean;
@@ -79,6 +83,10 @@ interface ParsedArgs {
   statusline: boolean;
   health: boolean;
   ascii: boolean;
+  host: string;
+  port: number;
+  allowLan: boolean;
+  allowReveal: boolean;
   error?: string;
 }
 
@@ -93,13 +101,43 @@ export function parseArgs(argv: string[]): ParsedArgs {
     statusline: false,
     health: false,
     ascii: false,
+    host: DEFAULT_SERVE_HOST,
+    port: DEFAULT_SERVE_PORT,
+    allowLan: false,
+    allowReveal: false,
   };
 
-  for (const arg of argv) {
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i]!;
     if (isSecretFlag(arg)) {
       result.error =
-        "Security error: secrets are never accepted as CLI flags. Use environment variables (QVANE_CPA_KEY, QVANE_OPENROUTER_KEY, QVANE_DEEPSEEK_KEY) or the 0600 config file.";
+        "Security error: secrets are never accepted as CLI flags. Use environment variables (QVANE_CPA_KEY, QVANE_OPENROUTER_KEY, QVANE_DEEPSEEK_KEY, QVANE_SERVE_TOKEN) or the 0600 config file.";
       return result;
+    }
+
+    if (arg === "--host" || arg.startsWith("--host=")) {
+      const value = arg.startsWith("--host=") ? arg.slice("--host=".length) : argv[++i];
+      if (!value || value.trim() === "") {
+        result.error = "Missing value for --host.";
+        return result;
+      }
+      result.host = value.trim();
+      continue;
+    }
+
+    if (arg === "--port" || arg.startsWith("--port=")) {
+      const raw = arg.startsWith("--port=") ? arg.slice("--port=".length) : argv[++i];
+      if (!raw || !/^\d+$/.test(raw.trim())) {
+        result.error = `Invalid value for --port: ${String(raw ?? "")} (expected integer 0-65535).`;
+        return result;
+      }
+      const parsedPort = Number(raw.trim());
+      if (!Number.isInteger(parsedPort) || parsedPort < 0 || parsedPort > 65535) {
+        result.error = `Invalid value for --port: ${raw} (expected integer 0-65535).`;
+        return result;
+      }
+      result.port = parsedPort;
+      continue;
     }
 
     switch (arg) {
@@ -108,6 +146,9 @@ export function parseArgs(argv: string[]): ParsedArgs {
         break;
       case "doctor":
         result.command = "doctor";
+        break;
+      case "serve":
+        result.command = "serve";
         break;
       case "--help":
       case "-h":
@@ -141,6 +182,12 @@ export function parseArgs(argv: string[]): ParsedArgs {
       case "--ascii":
         result.ascii = true;
         break;
+      case "--allow-lan":
+        result.allowLan = true;
+        break;
+      case "--allow-reveal":
+        result.allowReveal = true;
+        break;
       default:
         result.error = `Unknown argument: ${arg}. Run 'qvane --help' for usage.`;
         return result;
@@ -158,6 +205,7 @@ function getHelpText(): string {
     "  qvane [options]           Smart pool summary (cache-aware)",
     "  qvane init                Interactive setup wizard (writes 0600 config.json)",
     "  qvane doctor              Run Node, permission, lockfile & source diagnostics",
+    "  qvane serve [options]     Start read-only Mini-PWA & Shortcut HTTP server",
     "",
     "Options:",
     "  --all                     Per-account breakdown grouped by provider",
@@ -171,11 +219,18 @@ function getHelpText(): string {
     "  -h, --help                Show help",
     "  -v, --version             Show version",
     "",
+    "Serve Options:",
+    `  --host <addr>             Bind address (default: ${DEFAULT_SERVE_HOST})`,
+    `  --port <num>              Listen port (default: ${DEFAULT_SERVE_PORT})`,
+    "  --allow-lan               Allow binding to non-loopback host (e.g. 0.0.0.0)",
+    "  --allow-reveal            Allow ?reveal=1 on /api/summary.json",
+    "",
     "Environment Variables (secrets are NEVER accepted as CLI flags):",
     "  QVANE_CPA_URL             CLIProxyAPI base URL (default: http://127.0.0.1:8317)",
     "  QVANE_CPA_KEY             CLIProxyAPI management secret key",
     "  QVANE_OPENROUTER_KEY      OpenRouter API key",
     "  QVANE_DEEPSEEK_KEY        DeepSeek API key",
+    "  QVANE_SERVE_TOKEN         Separate read-only Bearer token for 'qvane serve'",
   ].join("\n");
 }
 
@@ -478,6 +533,43 @@ async function runDoctor(io: CliIo, ascii: boolean): Promise<number> {
   return hasError ? 2 : hasWarn ? 1 : 0;
 }
 
+async function runServe(io: CliIo, parsed: ParsedArgs): Promise<number> {
+  let handle;
+  try {
+    handle = await startServeServer({
+      host: parsed.host,
+      port: parsed.port,
+      allowLan: parsed.allowLan,
+      allowReveal: parsed.allowReveal,
+      env: io.env,
+      now: io.now,
+      fetchImpl: io.fetchImpl,
+      registerSignals: false,
+    });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    io.stderr(msg);
+    return 2;
+  }
+
+  io.stdout(
+    `QuotaVane serve v${APP_VERSION} listening on ${handle.url} (read-only Bearer auth enabled${parsed.allowReveal ? ", reveal allowed" : ""})`,
+  );
+
+  await new Promise<void>((resolve) => {
+    const shutdown = (): void => {
+      process.off("SIGINT", shutdown);
+      process.off("SIGTERM", shutdown);
+      void handle.close().finally(resolve);
+    };
+    process.once("SIGINT", shutdown);
+    process.once("SIGTERM", shutdown);
+  });
+
+  io.stdout("QuotaVane serve stopped.");
+  return 0;
+}
+
 export async function runCli(
   argv: string[],
   customIo?: Partial<CliIo>,
@@ -514,6 +606,10 @@ export async function runCli(
 
   if (parsed.command === "doctor") {
     return runDoctor(io, parsed.ascii);
+  }
+
+  if (parsed.command === "serve") {
+    return runServe(io, parsed);
   }
 
   const now = io.now ?? Date.now;

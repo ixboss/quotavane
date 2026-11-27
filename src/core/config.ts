@@ -212,10 +212,14 @@ export function loadConfig(options?: {
   let deepseek = base.sources.deepseek;
   let cooldownSeconds = base.cooldownSeconds;
   let warnThresholdPct = base.warnThresholdPct;
+  let serveReadOnlyToken = base.serveReadOnlyToken;
 
   if (parsed) {
     cooldownSeconds = enforceCooldownFloor(parsed.cooldownSeconds);
     warnThresholdPct = normalizeWarnThreshold(parsed.warnThresholdPct);
+    if (typeof parsed.serveReadOnlyToken === "string" && parsed.serveReadOnlyToken.trim() !== "") {
+      serveReadOnlyToken = parsed.serveReadOnlyToken.trim();
+    }
 
     const src = parsed.sources;
     if (src && typeof src === "object") {
@@ -327,10 +331,16 @@ export function loadConfig(options?: {
     };
   }
 
+  const envServeToken = env.QVANE_SERVE_TOKEN?.trim();
+  if (envServeToken) {
+    serveReadOnlyToken = envServeToken;
+  }
+
   return {
     configVersion: CONFIG_VERSION,
     cooldownSeconds: enforceCooldownFloor(cooldownSeconds),
     warnThresholdPct: normalizeWarnThreshold(warnThresholdPct),
+    ...(serveReadOnlyToken ? { serveReadOnlyToken } : {}),
     sources: {
       cliproxyapi,
       ...(openrouter ? { openrouter } : {}),
@@ -356,9 +366,11 @@ export function collectSecrets(
   }
   add(config.sources.openrouter?.apiKey);
   add(config.sources.deepseek?.apiKey);
+  add(config.serveReadOnlyToken);
   add(env.QVANE_CPA_KEY);
   add(env.QVANE_OPENROUTER_KEY);
   add(env.QVANE_DEEPSEEK_KEY);
+  add(env.QVANE_SERVE_TOKEN);
 
   return [...found];
 }

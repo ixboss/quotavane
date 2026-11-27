@@ -1,0 +1,161 @@
+export const CONFIG_VERSION = 1 as const;
+export const SCHEMA_VERSION = 1 as const;
+export const APP_VERSION = "0.1.0" as const;
+
+export const DEFAULT_COOLDOWN_SECONDS = 90;
+export const MIN_COOLDOWN_SECONDS = 60;
+export const STALE_LOCK_MS = 15_000;
+export const LOCAL_TIMEOUT_MS = 5_000;
+export const EXTERNAL_TIMEOUT_MS = 8_000;
+export const DEFAULT_WARN_THRESHOLD_PCT = 15;
+export const DEFAULT_CPA_URL = "http://127.0.0.1:8317";
+export const DEFAULT_OPENROUTER_URL = "https://openrouter.ai";
+export const DEFAULT_DEEPSEEK_URL = "https://api.deepseek.com";
+
+export type HealthLevel = "ok" | "warn" | "dead" | "error";
+
+export type AccountStatus =
+  | "OK"
+  | "WARN"
+  | "EXHAUSTED"
+  | "RATE_LIMITED"
+  | "AUTH_DEAD"
+  | "UNKNOWN"
+  | "ERR";
+
+export type SourceKind = "cliproxyapi" | "openrouter" | "deepseek";
+
+export type ErrorCode =
+  | "MANAGEMENT_DISABLED"
+  | "AUTH_FAILED"
+  | "UNREACHABLE"
+  | "TIMEOUT"
+  | "RATE_LIMITED"
+  | "INVALID_RESPONSE"
+  | "HTTP_ERROR"
+  | "CONFIG_ERROR"
+  | "UNKNOWN_ERROR";
+
+export type BucketUnit = "pct" | "usd" | "credits" | "requests" | "tokens" | "unknown";
+
+export interface QuotaBucket {
+  id: string;
+  label: string;
+  remainingPct: number | null;
+  used: number | null;
+  limit: number | null;
+  remaining: number | null;
+  unit: BucketUnit;
+  currency?: string;
+  resetAt: string | null;
+  window?: string;
+}
+
+export interface SourceError {
+  sourceId: string;
+  sourceKind: SourceKind;
+  code: ErrorCode;
+  message: string;
+  hint?: string;
+  httpStatus?: number;
+  retryAfterAt?: string | null;
+}
+
+export interface AccountQuota {
+  id: string;
+  sourceId: string;
+  sourceKind: SourceKind;
+  provider: string;
+  label: string;
+  status: AccountStatus;
+  remainingPct: number | null;
+  resetAt: string | null;
+  buckets: QuotaBucket[];
+  error?: SourceError;
+}
+
+export interface InternalAccountQuota extends AccountQuota {
+  rawLabel: string;
+}
+
+export interface QuotaPool {
+  provider: string;
+  sourceKinds: SourceKind[];
+  totalAccounts: number;
+  healthyAccounts: number;
+  warnAccounts: number;
+  deadAccounts: number;
+  errorAccounts: number;
+  aggregateRemainingPct: number | null;
+  soonestResetAt: string | null;
+  health: HealthLevel;
+  summaryNote?: string;
+  accounts: AccountQuota[];
+}
+
+export interface QuotaSnapshot {
+  schemaVersion: typeof SCHEMA_VERSION;
+  generatedAt: string;
+  fetchedAt: string;
+  fromCache: boolean;
+  stale: boolean;
+  health: HealthLevel;
+  pools: QuotaPool[];
+  errors: SourceError[];
+  shortText: string;
+}
+
+export interface SourceFetchResult {
+  sourceId: string;
+  sourceKind: SourceKind;
+  accounts: InternalAccountQuota[];
+  errors: SourceError[];
+  retryAfterAt?: string | null;
+}
+
+export interface QuotaSourceContext {
+  redact: (text: string) => string;
+  timeoutMs: number;
+  warnThresholdPct: number;
+  now: () => number;
+  fetchImpl: typeof fetch;
+}
+
+export interface QuotaSource {
+  readonly id: string;
+  readonly kind: SourceKind;
+  readonly isLocal: boolean;
+  fetchQuota(ctx: QuotaSourceContext): Promise<SourceFetchResult>;
+}
+
+export interface CliProxyApiSourceConfig {
+  id?: string;
+  url: string;
+  managementKey?: string;
+  enabled?: boolean;
+}
+
+export interface OpenRouterSourceConfig {
+  id?: string;
+  apiKey?: string;
+  baseUrl?: string;
+  enabled?: boolean;
+}
+
+export interface DeepSeekSourceConfig {
+  id?: string;
+  apiKey?: string;
+  baseUrl?: string;
+  enabled?: boolean;
+}
+
+export interface QvaneConfig {
+  configVersion: typeof CONFIG_VERSION;
+  cooldownSeconds: number;
+  warnThresholdPct: number;
+  sources: {
+    cliproxyapi: CliProxyApiSourceConfig[];
+    openrouter?: OpenRouterSourceConfig;
+    deepseek?: DeepSeekSourceConfig;
+  };
+}

@@ -1,0 +1,37 @@
+{
+  "name": "quotavane",
+  "version": "0.1.0",
+  "description": "Zero-dependency, read-only multi-provider AI quota companion CLI",
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "bin": {
+    "qvane": "./dist/cli/index.js",
+    "quotavane": "./dist/cli/index.js"
+  },
+  "imports": {
+    "#core/*.js": {
+      "types": "./dist/core/*.d.ts",
+      "default": "./dist/core/*.js"
+    },
+    "#cli/*.js": {
+      "types": "./dist/cli/*.d.ts",
+      "default": "./dist/cli/*.js"
+    }
+  },
+  "files": [
+    "dist",
+    "LICENSE",
+    "docs"
+  ],
+  "scripts": {
+    "build": "tsc && tsc -p tsconfig.test.json",
+    "test": "node --test dist/tests/*.test.js"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "typescript": "^5.8.3"
+  }
+}

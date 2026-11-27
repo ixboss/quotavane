@@ -1,0 +1,12 @@
+# QuotaVane (`qvane`) Repository Map
+
+- `src/core/types.ts` — Shared schema (`schemaVersion: 1`, `configVersion: 1`), `QuotaSource` interface, pools, buckets, errors, and health levels.
+- `src/core/config.ts` — XDG/AppData config & cache paths, `0600` atomic writer, POSIX permission validator, env overrides, label masking, and secret redaction.
+- `src/core/cache.ts` — Atomic `renameSync` cache persistence, `wx` `.lock` file with 15s stale recovery, shared cooldown (`>=60s`), and per-source `Retry-After` persistence.
+- `src/core/engine.ts` — `Promise.allSettled` orchestration, local/external timeouts, pool aggregation, `shortText` mobile summary, and non-blocking cache-first statusline reader.
+- `src/core/sources/cliproxyapi.ts` — Multi-instance CLIProxyAPI management adapter (`/auth-files`, `/quota/providers`, `/quota/fetch`, fallback `/api-call`, 404 `MANAGEMENT_DISABLED`, isolated account `AUTH_DEAD`).
+- `src/core/sources/openrouter.ts` — Official `GET /api/v1/key` adapter normalizing `usage`, `limit`, `limit_remaining`, `limit_reset`.
+- `src/core/sources/deepseek.ts` — Official `GET /user/balance` adapter normalizing `is_available` and `balance_infos`.
+- `src/cli/render.ts` — Adaptive `<60` col mobile (Termius) and `>=60` col desktop (Kitty) Unicode/ASCII renderers, `--oneline`, and `--statusline`.
+- `src/cli/index.ts` — Zero-dependency arg parser, secret-flag guard, `init` wizard, `doctor` diagnostics, `--health` exit codes, and CLI entrypoint.
+- `tests/*.test.ts` — `node:test` + local `node:http` mock suites covering cache/locks/Retry-After, adapters, security/privacy, CLI flags, and renderers.

@@ -14,12 +14,18 @@ export interface AuthLatchEntry {
   httpStatus: number;
 }
 
+export interface BurnBaselineEntry {
+  pct: number;
+  atMs: number;
+}
+
 export interface CacheEnvelope {
   cacheVersion: 1;
   snapshot: QuotaSnapshot | null;
   rawLabels: Record<string, string>;
   retryAfterBySource: Record<string, number>;
   authLatchBySource?: Record<string, AuthLatchEntry>;
+  burnBaselines?: Record<string, BurnBaselineEntry>;
 }
 
 export interface LockPayload {
@@ -67,6 +73,7 @@ export function createEmptyCache(): CacheEnvelope {
     rawLabels: {},
     retryAfterBySource: {},
     authLatchBySource: {},
+    burnBaselines: {},
   };
 }
 
@@ -130,6 +137,29 @@ export function readCache(cacheFile: string): CacheEnvelope {
         }
       }
     }
+    const burnBaselines: Record<string, BurnBaselineEntry> = {};
+    if (
+      rec.burnBaselines &&
+      typeof rec.burnBaselines === "object" &&
+      !Array.isArray(rec.burnBaselines)
+    ) {
+      for (const [k, v] of Object.entries(
+        rec.burnBaselines as Record<string, unknown>,
+      )) {
+        if (v && typeof v === "object" && !Array.isArray(v)) {
+          const entry = v as Record<string, unknown>;
+          if (
+            typeof entry.pct === "number" &&
+            Number.isFinite(entry.pct) &&
+            typeof entry.atMs === "number" &&
+            Number.isFinite(entry.atMs)
+          ) {
+            burnBaselines[k] = { pct: entry.pct, atMs: entry.atMs };
+          }
+        }
+      }
+    }
+
     const snapshot =
       rec.snapshot &&
       typeof rec.snapshot === "object" &&
@@ -144,6 +174,7 @@ export function readCache(cacheFile: string): CacheEnvelope {
       rawLabels,
       retryAfterBySource,
       authLatchBySource,
+      burnBaselines,
     };
   } catch {
     return createEmptyCache();

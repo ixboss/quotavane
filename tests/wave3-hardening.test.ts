@@ -570,40 +570,41 @@ describe("Wave 3 (PRD v1.2 Hardening)", () => {
       shortText: "QuotaVane: OK\nGemini: 78% (6/6) rst 2h",
     };
 
-    // Wide (>=60 cols)
+    // Wide (>=58 cols) — Per-Account Cards with horizontal dual-track bars
     const wide = renderDefault(snap, { columns: 100, nowMs });
     assert.match(wide, /Active: gemini-2\.5-pro \(a\*\*\*@gmail\.com\)/);
-    assert.match(wide, /MODEL FAMILY\s+ACCTS\s+BOTTLENECK\s+5H\s+7D\s+STATUS/);
-    assert.match(wide, /Gemini\s+6\/6/);
+    assert.match(wide, /Pool Avg: Gemini 78%/);
+    assert.match(wide, /▶ a\*\*\*@gmail\.com\s+LIVE\s+● OK/);
     assert.match(wide, /78%/);
     assert.match(wide, /84%/);
 
-    // Narrow (<60 cols, 38 cols mobile)
+    // Narrow (<58 cols, 38 cols mobile)
     const narrow = renderDefault(snap, { columns: 38, nowMs });
     for (const line of narrow.split("\n")) {
       assert.ok(line.length <= 38, `Narrow line exceeded 38 cols (${line.length}): "${line}"`);
     }
     assert.match(narrow, /Active: gemini-2\.5-pro/);
-    assert.match(narrow, /● Gemini 6\/6 5h:78% 7d:84% ↻2h/);
+    assert.match(narrow, /Gemini\s+7d:84%.*5h:78%/);
 
     // Narrow --ascii fallback (strictly 0x20-0x7E)
     const narrowAscii = renderDefault(snap, { columns: 38, ascii: true, nowMs });
     assert.match(narrowAscii, /^[\x20-\x7E\n]*$/);
-    assert.match(narrowAscii, /\[OK\] Gemini 6\/6 5h:78% 7d:84%/);
+    assert.match(narrowAscii, /Gemini\s+7d:84%.*5h:78%/);
 
-    // --all per-account 5h/7d split + draining marker
+    // --all per-account 7d/5h split + draining marker
     const allWide = renderAll(snap, { columns: 100, nowMs });
-    assert.match(allWide, /▶ a\*\*\*@gmail\.com.*5h:78%\s+7d:84%.*\[ACTIVE\]/);
+    assert.match(allWide, /▶ a\*\*\*@gmail\.com\s+LIVE\s+● OK/);
+    assert.match(allWide, /7d\s+.*84%.*5h\s+.*78%/);
 
-    // Mini-PWA HTML < 15 KB raw + gzipped, zero SW, Active strip + 5h/7d pills
+    // Mini-PWA HTML < 15 KB raw + gzipped, zero SW, macro strip + dual-track horizontal bars
     const pwaHtml = renderPwaHtml();
     const rawBytes = Buffer.byteLength(pwaHtml, "utf8");
     const gzipBytes = zlib.gzipSync(pwaHtml).byteLength;
     assert.ok(rawBytes < 15 * 1024, `Mini-PWA raw HTML exceeded 15 KB: ${rawBytes} bytes`);
     assert.ok(gzipBytes < 15 * 1024, `Mini-PWA gzipped HTML exceeded 15 KB: ${gzipBytes} bytes`);
     assert.ok(!/serviceWorker|navigator\.serviceWorker|sw\.js/i.test(pwaHtml));
-    assert.ok(pwaHtml.includes('id="active-strip"'));
-    assert.ok(pwaHtml.includes("wpills"));
+    assert.ok(pwaHtml.includes('id="macro"'));
+    assert.ok(pwaHtml.includes("bar7") && pwaHtml.includes("bar5"));
     assert.ok(pwaHtml.includes("isActiveDraining"));
 
     // OpenCode plugin enriches activeUsage from read-only ctx.session.model without calling session.prompt/hook

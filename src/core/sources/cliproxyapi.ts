@@ -4,10 +4,12 @@ import type {
   AccountStatus,
   CliProxyApiSourceConfig,
   InternalAccountQuota,
+  ModelCooldown,
   ModelGroup,
   QuotaBucket,
   QuotaSource,
   QuotaSourceContext,
+  RoutingInfo,
   SourceError,
   SourceFetchResult,
   WindowKind,
@@ -69,8 +71,9 @@ const ANTIGRAVITY_PROD_QUOTA_URL =
   "https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary";
 const ANTIGRAVITY_DAILY_QUOTA_URL =
   "https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary";
-const ANTIGRAVITY_USER_AGENT = "antigravity/1.104.0 linux/amd64";
+export const ANTIGRAVITY_USER_AGENT = "antigravity/hub/2.23.0 darwin/arm64";
 const TEN_MINUTES_MS = 10 * 60 * 1000;
+const ONE_HOUR_MS = 60 * 60 * 1000;
 
 const BUILTIN_APICALL_PROVIDERS = new Set([
   "antigravity",
@@ -193,6 +196,8 @@ function extractQuotaProviders(payload: unknown): Set<string> | null {
 interface RecentRequestsStats {
   bucketsAgo: number;
   latestBucketCount: number;
+  recentRequests10m: number;
+  recentRequests1h: number;
   totalRequests: number;
   explicitTimestampMs: number | null;
 }
@@ -206,6 +211,9 @@ interface RawAuthFile {
   activeModel: string | null;
   isActiveHint: boolean;
   recentRequests: RecentRequestsStats | null;
+  recentRequests10m?: number;
+  recentRequests1h?: number;
+  cooldowns: ModelCooldown[];
 }
 
 function extractProjectId(rec: Record<string, unknown>): string | null {
@@ -234,7 +242,7 @@ function extractProjectId(rec: Record<string, unknown>): string | null {
   return null;
 }
 
-function parseRecentRequests(raw: unknown): RecentRequestsStats | null {
+function parseRecentRequests(raw: unknown, nowMs: number): RecentRequestsStats | null {
   if (!Array.isArray(raw) || raw.length === 0) {
     return null;
   }
@@ -242,7 +250,11 @@ function parseRecentRequests(raw: unknown): RecentRequestsStats | null {
   let latestIdx = -1;
   let latestCount = 0;
   let totalRequests = 0;
+  let recentRequests10m = 0;
+  let recentRequests1h = 0;
   let bestTsMs: number | null = null;
+  const lastBucketIdx = raw.length - 1;
+  const oneHourStartIdx = Math.max(0, raw.length - 6);
 
   for (let i = 0; i < raw.length; i++) {
     const el = raw[i];
@@ -252,16 +264,37 @@ function parseRecentRequests(raw: unknown): RecentRequestsStats | null {
         totalRequests += count;
         latestIdx = i;
         latestCount = count;
+        if (i === lastBucketIdx) {
+          recentRequests10m += count;
+        }
+        if (i >= oneHourStartIdx) {
+          recentRequests1h += count;
+        }
       }
       continue;
     }
 
     if (typeof el === "object" && el !== null && !Array.isArray(el)) {
       const obj = el as Record<string, unknown>;
-      const countVal = toFiniteNumber(
+      const directCount = toFiniteNumber(
         obj.count ?? obj.requests ?? obj.total ?? obj.value,
       );
-      const effectiveCount = countVal !== null ? countVal : 1;
+      let effectiveCount: number;
+      if (directCount !== null) {
+        effectiveCount = directCount;
+      } else if (
+        obj.success !== undefined ||
+        obj.failed !== undefined ||
+        obj.success_count !== undefined ||
+        obj.failure_count !== undefined
+      ) {
+        const succ = toFiniteNumber(obj.success ?? obj.success_count) ?? 0;
+        const fail = toFiniteNumber(obj.failed ?? obj.failure_count) ?? 0;
+        effectiveCount = succ + fail;
+      } else {
+        effectiveCount = 1;
+      }
+
       if (effectiveCount <= 0) {
         continue;
       }
@@ -271,6 +304,13 @@ function parseRecentRequests(raw: unknown): RecentRequestsStats | null {
       );
       const tsMs = tsIso ? Date.parse(tsIso) : null;
       if (tsMs !== null && Number.isFinite(tsMs)) {
+        const ageMs = nowMs - tsMs;
+        if (ageMs <= TEN_MINUTES_MS) {
+          recentRequests10m += effectiveCount;
+        }
+        if (ageMs <= ONE_HOUR_MS) {
+          recentRequests1h += effectiveCount;
+        }
         if (
           bestTsMs === null ||
           tsMs > bestTsMs ||
@@ -281,6 +321,12 @@ function parseRecentRequests(raw: unknown): RecentRequestsStats | null {
           latestCount = effectiveCount;
         }
       } else {
+        if (i === lastBucketIdx) {
+          recentRequests10m += effectiveCount;
+        }
+        if (i >= oneHourStartIdx) {
+          recentRequests1h += effectiveCount;
+        }
         latestIdx = i;
         latestCount = effectiveCount;
       }
@@ -294,12 +340,43 @@ function parseRecentRequests(raw: unknown): RecentRequestsStats | null {
   return {
     bucketsAgo: raw.length - 1 - latestIdx,
     latestBucketCount: latestCount,
+    recentRequests10m,
+    recentRequests1h,
     totalRequests,
     explicitTimestampMs: bestTsMs,
   };
 }
 
-function applyRecentRequestsWinner(authFiles: RawAuthFile[], nowMs: number): void {
+function applyRecentRequestsActivity(authFiles: RawAuthFile[], nowMs: number): void {
+  // 1. Copy 10m / 1h counts onto all accounts and mark EVERY account with
+  //    activity in the latest 10-minute bucket as actively draining (supports
+  //    round-robin + session-affinity where multiple emails run concurrently).
+  let hasConcurrentActive = false;
+  for (const f of authFiles) {
+    const rr = f.recentRequests;
+    if (!rr) {
+      continue;
+    }
+    if (rr.recentRequests10m > 0) {
+      f.recentRequests10m = rr.recentRequests10m;
+      f.recentRequests1h = rr.recentRequests1h;
+      f.isActiveHint = true;
+      hasConcurrentActive = true;
+      if (!f.lastActiveAt) {
+        const tsMs = rr.explicitTimestampMs ?? nowMs;
+        f.lastActiveAt = new Date(tsMs).toISOString();
+      }
+    } else if (rr.recentRequests1h > 0) {
+      f.recentRequests1h = rr.recentRequests1h;
+    }
+  }
+
+  if (hasConcurrentActive) {
+    return;
+  }
+
+  // 2. Fallback when no account has activity in the latest 10m bucket:
+  //    pick the single most recently active account from older buckets.
   let maxExplicitActiveMs = -Infinity;
   for (const f of authFiles) {
     if (f.lastActiveAt) {
@@ -364,7 +441,172 @@ function applyRecentRequestsWinner(authFiles: RawAuthFile[], nowMs: number): voi
   }
 }
 
-function extractActivityFromRecord(rec: Record<string, unknown>): {
+function extractCooldownsFromRecord(
+  rec: Record<string, unknown>,
+  nowMs: number,
+): ModelCooldown[] {
+  let rawList: unknown[] | null = null;
+  if (Array.isArray(rec.cooldowns)) {
+    rawList = rec.cooldowns;
+  } else if (
+    rec.cooldown_snapshot &&
+    typeof rec.cooldown_snapshot === "object" &&
+    !Array.isArray(rec.cooldown_snapshot) &&
+    Array.isArray((rec.cooldown_snapshot as Record<string, unknown>).records)
+  ) {
+    rawList = (rec.cooldown_snapshot as Record<string, unknown>).records as unknown[];
+  } else if (
+    rec.cooldownSnapshot &&
+    typeof rec.cooldownSnapshot === "object" &&
+    !Array.isArray(rec.cooldownSnapshot) &&
+    Array.isArray((rec.cooldownSnapshot as Record<string, unknown>).records)
+  ) {
+    rawList = (rec.cooldownSnapshot as Record<string, unknown>).records as unknown[];
+  }
+
+  if (!rawList || rawList.length === 0) {
+    return [];
+  }
+
+  const byModel = new Map<string, string>();
+  for (const item of rawList) {
+    if (typeof item !== "object" || item === null || Array.isArray(item)) {
+      continue;
+    }
+    const obj = item as Record<string, unknown>;
+    const rawModel =
+      obj.model_key ??
+      obj.modelKey ??
+      obj.model ??
+      obj.model_id ??
+      obj.modelId;
+    const scope = typeof obj.scope === "string" ? obj.scope.trim().toLowerCase() : "";
+    const model =
+      typeof rawModel === "string" && rawModel.trim() !== ""
+        ? rawModel.trim()
+        : scope === "credential"
+          ? "all"
+          : "";
+    if (!model) {
+      continue;
+    }
+
+    let resetsAt = toIsoDate(
+      obj.resets_at ??
+        obj.resetsAt ??
+        obj.retry_at ??
+        obj.retryAt ??
+        obj.until ??
+        obj.expires_at ??
+        obj.expiresAt,
+    );
+    if (!resetsAt) {
+      const remSec = toFiniteNumber(
+        obj.remaining_seconds ?? obj.remainingSeconds ?? obj.ttl ?? obj.retry_in,
+      );
+      if (remSec !== null && remSec > 0) {
+        resetsAt = new Date(nowMs + remSec * 1000).toISOString();
+      }
+    }
+    if (!resetsAt) {
+      continue;
+    }
+    const resetsMs = Date.parse(resetsAt);
+    if (!Number.isFinite(resetsMs) || resetsMs <= nowMs) {
+      continue;
+    }
+
+    const existing = byModel.get(model);
+    if (!existing || Date.parse(existing) < resetsMs) {
+      byModel.set(model, resetsAt);
+    }
+  }
+
+  return [...byModel.entries()]
+    .map(([model, resetsAt]) => ({ model, resetsAt }))
+    .sort((a, b) => Date.parse(a.resetsAt) - Date.parse(b.resetsAt));
+}
+
+function normalizeDurationBadge(raw: unknown): string | undefined {
+  if (typeof raw === "number" && Number.isFinite(raw) && raw > 0) {
+    const secs = Math.round(raw);
+    if (secs % 3600 === 0) return `${secs / 3600}h`;
+    if (secs % 60 === 0) return `${secs / 60}m`;
+    return `${secs}s`;
+  }
+  if (typeof raw !== "string") {
+    return undefined;
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return undefined;
+  }
+  // Normalize Go duration strings like "1h0m0s" -> "1h", "30m0s" -> "30m"
+  const compact = trimmed
+    .replace(/(\d+h)0m0s$/i, "$1")
+    .replace(/(\d+h\d+m)0s$/i, "$1")
+    .replace(/(\d+m)0s$/i, "$1");
+  return compact;
+}
+
+export function parseRoutingFromConfig(payload: unknown): RoutingInfo | undefined {
+  if (typeof payload !== "object" || payload === null || Array.isArray(payload)) {
+    return undefined;
+  }
+  const root = payload as Record<string, unknown>;
+  const routing =
+    root.routing && typeof root.routing === "object" && !Array.isArray(root.routing)
+      ? (root.routing as Record<string, unknown>)
+      : root;
+
+  const rawStrategy =
+    routing.strategy ??
+    root["routing-strategy"] ??
+    root.routingStrategy;
+  const strategy =
+    typeof rawStrategy === "string" && rawStrategy.trim() !== ""
+      ? rawStrategy.trim()
+      : undefined;
+
+  const rawAffinity =
+    routing["session-affinity"] ??
+    routing.sessionAffinity ??
+    root["session-affinity"] ??
+    root.sessionAffinity;
+  const sessionAffinity =
+    rawAffinity === true ||
+    (typeof rawAffinity === "string" && rawAffinity.trim().toLowerCase() === "true");
+
+  const sessionAffinityTtl = normalizeDurationBadge(
+    routing["session-affinity-ttl"] ??
+      routing.sessionAffinityTtl ??
+      root["session-affinity-ttl"] ??
+      root.sessionAffinityTtl,
+  );
+
+  const parts: string[] = [];
+  if (strategy) {
+    parts.push(strategy);
+  }
+  if (sessionAffinity) {
+    parts.push(sessionAffinityTtl ? `sticky ${sessionAffinityTtl}` : "sticky");
+  }
+  if (parts.length === 0) {
+    return undefined;
+  }
+
+  return {
+    ...(strategy ? { strategy } : {}),
+    ...(sessionAffinity ? { sessionAffinity } : {}),
+    ...(sessionAffinityTtl ? { sessionAffinityTtl } : {}),
+    badge: parts.join(" · "),
+  };
+}
+
+function extractActivityFromRecord(
+  rec: Record<string, unknown>,
+  nowMs: number,
+): {
   lastActiveAt: string | null;
   activeModel: string | null;
   isActiveHint: boolean;
@@ -438,11 +680,13 @@ function extractActivityFromRecord(rec: Record<string, unknown>): {
 
   let recentRequests = parseRecentRequests(
     rec.recent_requests ?? rec.recentRequests,
+    nowMs,
   );
   if (!recentRequests) {
     for (const nested of nestedCandidates) {
       recentRequests = parseRecentRequests(
         nested.recent_requests ?? nested.recentRequests,
+        nowMs,
       );
       if (recentRequests) {
         break;
@@ -462,7 +706,7 @@ function extractActivityFromRecord(rec: Record<string, unknown>): {
   return { lastActiveAt, activeModel, isActiveHint, recentRequests };
 }
 
-function extractAuthFiles(payload: unknown): RawAuthFile[] | null {
+function extractAuthFiles(payload: unknown, nowMs: number): RawAuthFile[] | null {
   let list: unknown[] | null = null;
   if (Array.isArray(payload)) {
     list = payload;
@@ -503,20 +747,22 @@ function extractAuthFiles(payload: unknown): RawAuthFile[] | null {
         : String(authIndexRaw);
 
     const projectId = extractProjectId(rec);
-    const activity = extractActivityFromRecord(rec);
+    const activity = extractActivityFromRecord(rec, nowMs);
+    const cooldowns = extractCooldownsFromRecord(rec, nowMs);
 
     results.push({
       authIndex: authIndexRaw,
       provider,
       rawLabel,
       projectId,
+      cooldowns,
       ...activity,
     });
   }
   return results;
 }
 
-const EIGHT_HOURS_MS = 8 * 3600 * 1000;
+const TWELVE_HOURS_MS = 12 * 3600 * 1000;
 const TWENTY_FOUR_HOURS_MS = 24 * 3600 * 1000;
 
 export function classifyWindow(hints: {
@@ -531,29 +777,57 @@ export function classifyWindow(hints: {
     .filter((v): v is string => typeof v === "string" && v.trim() !== "")
     .map((v) => v.trim());
 
-  // 1. Explicit window label match
-  for (const text of candidates) {
-    if (/(?:^|[^a-z0-9])(5h|5hrs?|5_hours?|5-hours?|five_hours?|five-hours?|session|burst)(?:[^a-z0-9]|$)/i.test(text)) {
-      return "5h";
-    }
-    if (/(?:^|[^a-z0-9])(7d|7days?|7-days?|7_days?|seven_days?|seven-days?|weekly|week)(?:[^a-z0-9]|$)/i.test(text)) {
-      return "7d";
-    }
-    if (/(?:^|[^a-z0-9])(monthly|month|30d|30days?|30-days?|30_days?)(?:[^a-z0-9]|$)/i.test(text)) {
-      return "monthly";
-    }
-    if (/(?:^|[^a-z0-9])(credit|credits|balance|usd)(?:[^a-z0-9]|$)/i.test(text)) {
-      return "credit";
+  const hasMonthlyLabel = candidates.some((text) =>
+    /(?:^|[^a-z0-9])(monthly|month|30d|30days?|30-days?|30_days?)(?:[^a-z0-9]|$)/i.test(text),
+  );
+  const hasCreditLabel = candidates.some((text) =>
+    /(?:^|[^a-z0-9])(credit|credits|balance|usd)(?:[^a-z0-9]|$)/i.test(text),
+  );
+
+  // 1. Strict reset time horizon (<=12h MUST map to 5h, >24h MUST map to 7d/monthly)
+  //    Never attach a 4h59m reset to 7d or a 6d23h reset to 5h.
+  if (hints.resetAt) {
+    const resetMs = Date.parse(hints.resetAt);
+    if (Number.isFinite(resetMs)) {
+      const diffMs = resetMs - hints.nowMs;
+      if (diffMs > 0 && diffMs <= TWELVE_HOURS_MS) {
+        return "5h";
+      }
+      if (diffMs > TWENTY_FOUR_HOURS_MS) {
+        return hasMonthlyLabel ? "monthly" : "7d";
+      }
     }
   }
 
-  // 2. Explicit duration seconds
+  // 2. Explicit window label match
+  for (const text of candidates) {
+    if (/(?:^|[^a-z0-9])(7d|7days?|7-days?|7_days?|seven_days?|seven-days?|weekly|week|168h|168[-_\s]?hours?)(?:[^a-z0-9]|$)/i.test(text)) {
+      return "7d";
+    }
+    if (/(?:^|[^a-z0-9])(5h|5hrs?|5_hours?|5-hours?|five_hours?|five-hours?|hourly|hours?|session|burst)(?:[^a-z0-9]|$)/i.test(text)) {
+      return "5h";
+    }
+    if (/5h|hour|session/i.test(text) && !/7d|week/i.test(text)) {
+      return "5h";
+    }
+    if (/7d|week/i.test(text)) {
+      return "7d";
+    }
+  }
+  if (hasMonthlyLabel) {
+    return "monthly";
+  }
+  if (hasCreditLabel) {
+    return "credit";
+  }
+
+  // 3. Explicit duration seconds
   if (
     typeof hints.durationSeconds === "number" &&
     Number.isFinite(hints.durationSeconds) &&
     hints.durationSeconds > 0
   ) {
-    if (hints.durationSeconds <= 8 * 3600) {
+    if (hints.durationSeconds <= 12 * 3600) {
       return "5h";
     }
     if (hints.durationSeconds > 24 * 3600 && hints.durationSeconds <= 14 * 86400) {
@@ -561,20 +835,6 @@ export function classifyWindow(hints: {
     }
     if (hints.durationSeconds > 14 * 86400) {
       return "monthly";
-    }
-  }
-
-  // 3. Reset time horizon (<=8h -> 5h, >24h -> 7d)
-  if (hints.resetAt) {
-    const resetMs = Date.parse(hints.resetAt);
-    if (Number.isFinite(resetMs)) {
-      const diffMs = resetMs - hints.nowMs;
-      if (diffMs > 0 && diffMs <= EIGHT_HOURS_MS) {
-        return "5h";
-      }
-      if (diffMs > TWENTY_FOUR_HOURS_MS) {
-        return "7d";
-      }
     }
   }
 
@@ -609,10 +869,17 @@ export function inferModelGroup(
       return null;
     }
     if (/gemini|imagen|veo/.test(lower)) {
-      return { id: "gemini", name: "Gemini" };
+      return {
+        id: "gemini",
+        name: /gemini\s+models?/i.test(lower) ? "Gemini Models" : "Gemini",
+      };
     }
     if (/claude|sonnet|opus|haiku|anthropic/.test(lower)) {
-      return { id: "claude", name: "Claude" };
+      const hasGpt = /(?:^|[^a-z])gpt(?:[^a-z]|$)/i.test(lower);
+      return {
+        id: "claude",
+        name: hasGpt ? "Claude & GPT" : "Claude",
+      };
     }
     if (/codex|gpt-|o1|o3|o4|openai|chatgpt|(?:^|[^a-z])gpt(?:[^a-z]|$)/.test(lower)) {
       return { id: "codex", name: "Codex" };
@@ -916,11 +1183,22 @@ function buildModelGroup(
     }
   }
 
+  // Attach resetAt strictly matching the bottleneck window first so a 5h reset (e.g. 4h59m)
+  // NEVER gets attached to a 7d bottleneck, and a 7d reset (6d23h) NEVER attaches to 5h.
+  const bottleneckBucket = bottleneckWindow
+    ? buckets.find(
+        (b) =>
+          ((b.windowKind && b.windowKind !== "unknown" ? b.windowKind : (b.window ?? b.id)) ===
+            bottleneckWindow) &&
+          b.resetAt !== null &&
+          Number.isFinite(Date.parse(b.resetAt)),
+      )
+    : undefined;
   const resetDates = buckets
     .map((b) => b.resetAt)
     .filter((v): v is string => v !== null && Number.isFinite(Date.parse(v)))
     .sort((a, b) => Date.parse(a) - Date.parse(b));
-  const soonestResetAt = resetDates[0] ?? null;
+  const soonestResetAt = bottleneckBucket?.resetAt ?? resetDates[0] ?? null;
 
   let status: AccountStatus;
   if (effectiveRemainingPct === null) {
@@ -1211,6 +1489,7 @@ export function parseQuotaPayload(
 
   let effectiveRemainingPct: number | null = null;
   let bottleneckWindow: string | null = null;
+  let bottleneckResetAt: string | null = null;
   for (const g of groups) {
     if (g.effectiveRemainingPct === null) {
       continue;
@@ -1221,11 +1500,13 @@ export function parseQuotaPayload(
     ) {
       effectiveRemainingPct = g.effectiveRemainingPct;
       bottleneckWindow = g.bottleneckWindow;
+      bottleneckResetAt = g.soonestResetAt;
     } else if (
       g.effectiveRemainingPct === effectiveRemainingPct &&
       windowSeverityRank(g.bottleneckWindow) > windowSeverityRank(bottleneckWindow)
     ) {
       bottleneckWindow = g.bottleneckWindow;
+      bottleneckResetAt = g.soonestResetAt;
     }
   }
 
@@ -1241,7 +1522,7 @@ export function parseQuotaPayload(
     remainingPct: effectiveRemainingPct,
     effectiveRemainingPct,
     bottleneckWindow,
-    resetAt: resetCandidates[0] ?? null,
+    resetAt: bottleneckResetAt ?? resetCandidates[0] ?? null,
   };
 }
 
@@ -1573,7 +1854,8 @@ export class CliProxyApiSource implements QuotaSource {
       };
     }
 
-    const authFiles = extractAuthFiles(authFilesPayload);
+    const nowMs = ctx.now();
+    const authFiles = extractAuthFiles(authFilesPayload, nowMs);
     if (!authFiles) {
       return {
         sourceId: this.id,
@@ -1589,8 +1871,26 @@ export class CliProxyApiSource implements QuotaSource {
       };
     }
 
-    // Non-destructively detect the most recently active account from local recent_requests buckets
-    applyRecentRequestsWinner(authFiles, ctx.now());
+    // Non-destructively detect all concurrently active accounts from local recent_requests buckets
+    applyRecentRequestsActivity(authFiles, nowMs);
+
+    // Optional non-fatal read of local GET /v0/management/config for routing badge
+    const routingPromise: Promise<RoutingInfo | undefined> = (async () => {
+      try {
+        const cfgRes = await ctx.fetchImpl(`${this.baseUrl}/v0/management/config`, {
+          method: "GET",
+          headers,
+          signal: AbortSignal.timeout(Math.min(ctx.timeoutMs, 2_500)),
+        });
+        if (!cfgRes.ok) {
+          return undefined;
+        }
+        const cfgPayload = await cfgRes.json().catch(() => null);
+        return parseRoutingFromConfig(cfgPayload);
+      } catch {
+        return undefined;
+      }
+    })();
 
     // Step 2: Capability probe GET /v0/management/quota/providers
     let useApiCallFallback = false;
@@ -1669,11 +1969,14 @@ export class CliProxyApiSource implements QuotaSource {
       return { file, providerIndex: count, routeDirectlyToApiCall };
     });
 
-    const settled = await Promise.allSettled(
-      indexedFiles.map(({ file, providerIndex, routeDirectlyToApiCall }) =>
-        this.fetchAccountQuota(ctx, file, providerIndex, routeDirectlyToApiCall),
+    const [settled, routing] = await Promise.all([
+      Promise.allSettled(
+        indexedFiles.map(({ file, providerIndex, routeDirectlyToApiCall }) =>
+          this.fetchAccountQuota(ctx, file, providerIndex, routeDirectlyToApiCall),
+        ),
       ),
-    );
+      routingPromise,
+    ]);
 
     const accounts: InternalAccountQuota[] = [];
     const errors: SourceError[] = [];
@@ -1721,6 +2024,7 @@ export class CliProxyApiSource implements QuotaSource {
       sourceKind: this.kind,
       accounts,
       errors,
+      ...(routing ? { routing } : {}),
       ...(maxRetryMs !== null
         ? { retryAfterAt: new Date(maxRetryMs).toISOString() }
         : {}),
@@ -2288,6 +2592,13 @@ export class CliProxyApiSource implements QuotaSource {
         ...(file.isActiveHint ? { isActiveDraining: true } : {}),
         ...(file.lastActiveAt ? { lastActiveAt: file.lastActiveAt } : {}),
         ...(file.activeModel ? { activeModel: file.activeModel } : {}),
+        ...(file.recentRequests10m !== undefined
+          ? { recentRequests10m: file.recentRequests10m }
+          : {}),
+        ...(file.recentRequests1h !== undefined
+          ? { recentRequests1h: file.recentRequests1h }
+          : {}),
+        ...(file.cooldowns.length > 0 ? { cooldowns: file.cooldowns } : {}),
       },
     };
   }

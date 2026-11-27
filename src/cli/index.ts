@@ -69,6 +69,7 @@ function isSecretFlag(arg: string): boolean {
 interface ParsedArgs {
   command: "default" | "init" | "doctor" | "serve" | "help" | "version";
   all: boolean;
+  compact: boolean;
   refresh: boolean;
   reveal: boolean;
   json: boolean;
@@ -87,6 +88,7 @@ export function parseArgs(argv: string[]): ParsedArgs {
   const result: ParsedArgs = {
     command: "default",
     all: false,
+    compact: false,
     refresh: false,
     reveal: false,
     json: false,
@@ -154,6 +156,9 @@ export function parseArgs(argv: string[]): ParsedArgs {
       case "--all":
         result.all = true;
         break;
+      case "--compact":
+        result.compact = true;
+        break;
       case "--refresh":
         result.refresh = true;
         break;
@@ -201,7 +206,8 @@ function getHelpText(): string {
     "  qvane serve [options]     Start read-only Mini-PWA & Shortcut HTTP server",
     "",
     "Options:",
-    "  --all                     Per-account breakdown grouped by provider",
+    "  --all                     Detailed per-account cards (with 1h counts & delta window)",
+    "  --compact                 Narrow <=42-col cards for mobile/Termius",
     "  --refresh                 Bypass local cooldown (never bypasses server Retry-After)",
     "  --reveal                  Unmask account emails/labels for this run only",
     "  --json                    Output schemaVersion: 1 JSON",
@@ -504,6 +510,7 @@ export async function runCli(
   const renderOpts = {
     ascii: parsed.ascii,
     columns: io.columns,
+    compact: parsed.compact,
     nowMs: now(),
     stale: snapshot.stale,
   };

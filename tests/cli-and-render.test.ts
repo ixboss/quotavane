@@ -133,9 +133,10 @@ describe("Renderer & CLI Subcommands", () => {
       );
     }
 
-    // 120-col wide (Kitty)
+    // 120-col wide (Kitty) — Per-Account Cards (no wide wrapped table)
     const wide = renderDefault(snap, { columns: 120, nowMs });
-    assert.match(wide, /MODEL FAMILY\s+ACCTS\s+BOTTLENECK\s+5H\s+7D\s+STATUS/);
+    assert.equal(wide.includes("MODEL FAMILY"), false, "Default view uses Per-Account Cards, not wide table");
+    assert.match(wide, /Pool Avg:/);
     assert.match(wide, /codex/);
     assert.match(wide, /deepseek/);
     assert.match(wide, /\$14\.20 USD/);

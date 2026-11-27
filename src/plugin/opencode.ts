@@ -98,6 +98,7 @@ export interface OpenCodeV2Plugin {
 
 export interface QuotaCommandOptions {
   all: boolean;
+  compact: boolean;
   refresh: boolean;
   reveal: boolean;
   error?: string;
@@ -109,11 +110,12 @@ export interface QuotaVanePluginOverrides {
   ascii?: boolean;
 }
 
-const USAGE_TEXT = "Usage: /quota [all | refresh | reveal]";
+const USAGE_TEXT = "Usage: /quota [all | compact | refresh | reveal]";
 
 export function parseQuotaCommandArgs(rawInput?: string): QuotaCommandOptions {
   const result: QuotaCommandOptions = {
     all: false,
+    compact: false,
     refresh: false,
     reveal: false,
   };
@@ -132,6 +134,10 @@ export function parseQuotaCommandArgs(rawInput?: string): QuotaCommandOptions {
       case "all":
       case "--all":
         result.all = true;
+        break;
+      case "compact":
+      case "--compact":
+        result.compact = true;
         break;
       case "refresh":
       case "--refresh":
@@ -347,9 +353,11 @@ export function createQuotaVanePlugin(
           overrides?.columns ??
           (typeof ctx.options?.columns === "number"
             ? ctx.options.columns
-            : parsed.all
-              ? 88
-              : 58);
+            : parsed.compact
+              ? 42
+              : parsed.all
+                ? 88
+                : 76);
 
         try {
           const rawSnapshot = await getQuotaSnapshot({
@@ -363,6 +371,7 @@ export function createQuotaVanePlugin(
           const renderOpts = {
             ascii,
             columns,
+            compact: parsed.compact,
             nowMs: now(),
             stale: snapshot.stale,
           };

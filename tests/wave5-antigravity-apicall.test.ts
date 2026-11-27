@@ -187,7 +187,7 @@ describe("Wave 5: CLIProxyAPI v8.1.2 Antigravity api-call & recent_requests", ()
         assert.deepEqual(payload.header, {
           Authorization: "Bearer $TOKEN$",
           "Content-Type": "application/json",
-          "User-Agent": "antigravity/1.104.0 linux/amd64",
+          "User-Agent": "antigravity/hub/2.23.0 darwin/arm64",
         });
       }
 
@@ -485,8 +485,12 @@ describe("Wave 5: CLIProxyAPI v8.1.2 Antigravity api-call & recent_requests", ()
       const geminiPool = snapshot.pools.find((p) => p.modelGroup === "gemini");
       assert.ok(geminiPool);
       const draining = geminiPool.accounts.filter((a) => a.isActiveDraining === true);
-      assert.equal(draining.length, 1);
-      assert.equal(draining[0]?.id, "cpa-rr:antigravity:4");
+      // Wave 6 multi-account round-robin: BOTH accounts active in latest 10m bucket (3 and 4) are marked draining
+      assert.equal(draining.length, 2);
+      assert.deepEqual(
+        draining.map((a) => a.id).sort(),
+        ["cpa-rr:antigravity:3", "cpa-rr:antigravity:4"],
+      );
     } finally {
       await closeServer(server);
       fs.rmSync(tmp, { recursive: true, force: true });

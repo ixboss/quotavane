@@ -425,13 +425,19 @@ const PROVIDER_PREFIXES: Record<string, string> = {
 
 const EMAIL_REGEX = /([a-zA-Z0-9._%+-]+)@([a-zA-Z0-9.-]+\.[a-zA-Z]{2,})/;
 
-export function maskLabel(rawLabel: string, provider: string, index: number): string {
+function normalizeLabelCandidate(rawLabel: string, provider: string): string {
   const normalizedProvider = provider.trim().toLowerCase();
   let candidate = rawLabel.trim().replace(/\.(json|txt|auth|yaml|yml)$/i, "");
   if (normalizedProvider) {
     const escaped = normalizedProvider.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     candidate = candidate.replace(new RegExp(`^${escaped}[-_]+`, "i"), "");
   }
+  return candidate;
+}
+
+export function maskLabel(rawLabel: string, provider: string, index: number): string {
+  const normalizedProvider = provider.trim().toLowerCase();
+  const candidate = normalizeLabelCandidate(rawLabel, provider);
 
   const emailMatch = EMAIL_REGEX.exec(candidate);
   if (emailMatch) {
@@ -447,4 +453,67 @@ export function maskLabel(rawLabel: string, provider: string, index: number): st
     "ac";
   const num = String(index + 1).padStart(2, "0");
   return `${prefix}-${num}`;
+}
+
+export function disambiguateAccountLabels(
+  accounts: ReadonlyArray<{
+    id: string;
+    provider: string;
+    label: string;
+    rawLabel: string;
+  }>,
+): Map<string, string> {
+  const uniqueById = new Map<
+    string,
+    { id: string; provider: string; label: string; rawLabel: string }
+  >();
+  for (const acc of accounts) {
+    if (!uniqueById.has(acc.id)) {
+      uniqueById.set(acc.id, acc);
+    }
+  }
+
+  const byMasked = new Map<
+    string,
+    Array<{ id: string; provider: string; label: string; rawLabel: string }>
+  >();
+  for (const acc of uniqueById.values()) {
+    const key = acc.label.toLowerCase();
+    const list = byMasked.get(key) ?? [];
+    list.push(acc);
+    byMasked.set(key, list);
+  }
+
+  const resolved = new Map<string, string>();
+  for (const group of byMasked.values()) {
+    if (group.length <= 1) {
+      const only = group[0];
+      if (only) {
+        resolved.set(only.id, only.label);
+      }
+      continue;
+    }
+
+    const sorted = [...group].sort(
+      (a, b) =>
+        a.rawLabel.toLowerCase().localeCompare(b.rawLabel.toLowerCase()) ||
+        a.id.localeCompare(b.id),
+    );
+    for (let i = 0; i < sorted.length; i++) {
+      const item = sorted[i]!;
+      const idx = i + 1;
+      const candidate = normalizeLabelCandidate(item.rawLabel, item.provider);
+      const emailMatch = EMAIL_REGEX.exec(candidate);
+      if (emailMatch) {
+        const local = emailMatch[1] ?? "";
+        const domain = emailMatch[2] ?? "";
+        const prefix = local.slice(0, Math.min(2, local.length));
+        resolved.set(item.id, `${prefix}***${idx}@${domain}`);
+      } else {
+        resolved.set(item.id, `${item.label}-${idx}`);
+      }
+    }
+  }
+
+  return resolved;
 }

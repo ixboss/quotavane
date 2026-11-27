@@ -3,15 +3,17 @@ import type {
   AccountStatus,
   ActiveUsage,
   HealthLevel,
+  ModelCooldown,
   QuotaBucket,
   QuotaPool,
   QuotaSnapshot,
-  WindowSummary,
+  RoutingInfo,
 } from "../core/types.js";
 
 export interface RenderOptions {
   ascii?: boolean;
   columns?: number;
+  compact?: boolean;
   nowMs?: number;
   stale?: boolean;
 }
@@ -26,6 +28,11 @@ interface GlyphSet {
   rule: string;
   reset: string;
   pin: string;
+  dot: string;
+  vbar: string;
+  down: string;
+  up: string;
+  cooldown: string;
 }
 
 const UNICODE_GLYPHS: GlyphSet = {
@@ -38,6 +45,11 @@ const UNICODE_GLYPHS: GlyphSet = {
   rule: "─",
   reset: "↻",
   pin: "▶",
+  dot: "·",
+  vbar: "│",
+  down: "▼",
+  up: "▲",
+  cooldown: "⏳ Cooldown:",
 };
 
 const ASCII_GLYPHS: GlyphSet = {
@@ -50,6 +62,11 @@ const ASCII_GLYPHS: GlyphSet = {
   rule: "-",
   reset: "rst",
   pin: ">",
+  dot: "|",
+  vbar: "|",
+  down: "v",
+  up: "^",
+  cooldown: "Cooldown:",
 };
 
 function getGlyphs(ascii: boolean): GlyphSet {
@@ -63,6 +80,10 @@ function getColumns(opts?: RenderOptions): number {
   const stdoutCols = process.stdout.columns;
   if (typeof stdoutCols === "number" && stdoutCols > 0) {
     return stdoutCols;
+  }
+  const stderrCols = process.stderr.columns;
+  if (typeof stderrCols === "number" && stderrCols > 0) {
+    return stderrCols;
   }
   return 80;
 }
@@ -96,6 +117,25 @@ function statusGlyph(status: AccountStatus, g: GlyphSet): string {
   }
 }
 
+function statusSeverity(status: AccountStatus): number {
+  switch (status) {
+    case "AUTH_DEAD":
+      return 6;
+    case "ERR":
+      return 5;
+    case "RATE_LIMITED":
+      return 4;
+    case "EXHAUSTED":
+      return 3;
+    case "WARN":
+      return 2;
+    case "UNKNOWN":
+      return 1;
+    case "OK":
+      return 0;
+  }
+}
+
 function padRight(text: string, width: number): string {
   if (text.length >= width) {
     return text.slice(0, width);
@@ -111,11 +151,14 @@ function padLeft(text: string, width: number): string {
 }
 
 function truncate(text: string, maxLen: number): string {
+  if (maxLen <= 0) {
+    return "";
+  }
   if (text.length <= maxLen) {
     return text;
   }
-  if (maxLen <= 1) {
-    return text.slice(0, maxLen);
+  if (maxLen === 1) {
+    return text.slice(0, 1);
   }
   return `${text.slice(0, maxLen - 1)}~`;
 }
@@ -166,23 +209,6 @@ function getPoolEffectivePct(pool: QuotaPool): number | null {
   return pool.effectiveRemainingPct ?? pool.aggregateRemainingPct;
 }
 
-function findWindowSummary(
-  pool: QuotaPool,
-  kind: "5h" | "7d",
-): WindowSummary | undefined {
-  const summaries = pool.windowSummaries;
-  if (!summaries || summaries.length === 0) {
-    return undefined;
-  }
-  if (kind === "5h") {
-    return summaries.find((w) => w.window === "5h");
-  }
-  return (
-    summaries.find((w) => w.window === "7d") ??
-    summaries.find((w) => w.window === "monthly")
-  );
-}
-
 function findAccountWindowBucket(
   acc: AccountQuota,
   kind: "5h" | "7d",
@@ -196,37 +222,6 @@ function findAccountWindowBucket(
     buckets.find((b) => (b.windowKind ?? b.window) === "7d") ??
     buckets.find((b) => (b.windowKind ?? b.window) === "monthly")
   );
-}
-
-function formatWindowCell(
-  summary: WindowSummary | undefined,
-  nowMs: number,
-  g: GlyphSet,
-  ascii: boolean,
-): string {
-  if (!summary || summary.averageRemainingPct === null) {
-    return "-";
-  }
-  const pctStr = `${Math.round(summary.averageRemainingPct)}%`;
-  const rst = formatReset(summary.soonestResetAt, nowMs);
-  if (rst === "-") {
-    return pctStr;
-  }
-  return ascii ? `${pctStr} ${rst}` : `${pctStr} ${g.reset}${rst}`;
-}
-
-function renderActiveStrip(
-  active: ActiveUsage | null | undefined,
-  cols: number,
-  g: GlyphSet,
-): string | null {
-  if (!active) {
-    return null;
-  }
-  const target = active.model ?? active.modelGroup ?? active.provider ?? "active";
-  const acct = active.label ? ` (${active.label})` : "";
-  const line = `${g.pin} Active: ${target}${acct}`;
-  return cols < 60 ? truncate(line, cols) : line;
 }
 
 function formatPoolMetric(pool: QuotaPool): string {
@@ -299,9 +294,218 @@ function shortProviderCode(provider: string): string {
   }
 }
 
+function categorySortRank(id: string): number {
+  switch (id.toLowerCase()) {
+    case "gemini":
+      return 0;
+    case "claude":
+      return 1;
+    case "codex":
+      return 2;
+    default:
+      return 3;
+  }
+}
+
+function formatPoolAvgName(pool: QuotaPool): string {
+  const raw = getPoolFamilyLabel(pool);
+  if (/^gemini\s+models?$/i.test(raw)) {
+    return "Gemini";
+  }
+  return raw;
+}
+
+function formatWideCategoryName(
+  groupId: string,
+  groupLabel: string,
+  provider: string,
+): string {
+  if (groupId === "gemini" && provider === "antigravity" && /^gemini$/i.test(groupLabel)) {
+    return "Gemini Models";
+  }
+  if (/claude.*gpt/i.test(groupLabel)) {
+    return "Claude & GPT";
+  }
+  return groupLabel;
+}
+
+function formatCompactCategoryName(groupId: string, groupLabel: string): string {
+  if (groupId === "gemini" || /^gemini/i.test(groupLabel)) {
+    return "Gemini";
+  }
+  if (groupId === "claude" || /^claude/i.test(groupLabel)) {
+    return "Claude";
+  }
+  if (groupId === "codex" || /^codex/i.test(groupLabel)) {
+    return "Codex";
+  }
+  return truncate(groupLabel, 7);
+}
+
+function formatRoutingHeader(routing: RoutingInfo | undefined): string | null {
+  if (!routing) {
+    return null;
+  }
+  if (routing.strategy && routing.sessionAffinity) {
+    const ttl = routing.sessionAffinityTtl ? ` ${routing.sessionAffinityTtl}` : "";
+    return `Routing: ${routing.strategy} (sticky${ttl})`;
+  }
+  return `Routing: ${routing.badge}`;
+}
+
+function formatDeltaBadge(
+  deltaPct: number | null | undefined,
+  deltaWindowMin: number | null | undefined,
+  g: GlyphSet,
+  detailed: boolean,
+): string {
+  if (deltaPct === null || deltaPct === undefined || !Number.isFinite(deltaPct) || deltaPct === 0) {
+    return "";
+  }
+  const rounded = Math.round(deltaPct);
+  if (rounded === 0) {
+    return "";
+  }
+  const arrow = rounded < 0 ? g.down : g.up;
+  const val = rounded > 0 ? `+${rounded}%` : `${rounded}%`;
+  if (detailed && deltaWindowMin && deltaWindowMin > 0) {
+    return `${arrow}${val}/${deltaWindowMin}m`;
+  }
+  return `${arrow}${val}`;
+}
+
+interface AccountCardCategory {
+  id: string;
+  label: string;
+  compactLabel: string;
+  bucket7d?: QuotaBucket;
+  bucket5h?: QuotaBucket;
+  effectiveRemainingPct: number | null;
+  resetAt: string | null;
+  deltaPct?: number | null;
+  deltaWindowMin?: number | null;
+  fallbackMetric: string;
+}
+
+interface AccountCard {
+  id: string;
+  provider: string;
+  label: string;
+  status: AccountStatus;
+  isActiveDraining: boolean;
+  recentRequests10m?: number;
+  recentRequests1h?: number;
+  cooldowns: ModelCooldown[];
+  categories: AccountCardCategory[];
+}
+
+function buildAccountCards(snapshot: QuotaSnapshot, nowMs: number): AccountCard[] {
+  const byId = new Map<string, AccountCard>();
+  const orderedPools = [...snapshot.pools].sort(
+    (a, b) =>
+      a.provider.localeCompare(b.provider) ||
+      categorySortRank(a.modelGroup ?? "") - categorySortRank(b.modelGroup ?? "") ||
+      (a.modelGroup ?? "").localeCompare(b.modelGroup ?? ""),
+  );
+
+  for (const pool of orderedPools) {
+    const groupId = (pool.modelGroup ?? pool.provider).toLowerCase();
+    const rawGroupLabel = getPoolFamilyLabel(pool);
+
+    for (const acc of pool.accounts) {
+      let card = byId.get(acc.id);
+      if (!card) {
+        const activeCds = (acc.cooldowns ?? []).filter(
+          (cd) => Number.isFinite(Date.parse(cd.resetsAt)) && Date.parse(cd.resetsAt) > nowMs,
+        );
+        card = {
+          id: acc.id,
+          provider: acc.provider.toLowerCase(),
+          label: acc.label,
+          status: acc.status,
+          isActiveDraining: acc.isActiveDraining === true,
+          recentRequests10m: acc.recentRequests10m,
+          recentRequests1h: acc.recentRequests1h,
+          cooldowns: activeCds,
+          categories: [],
+        };
+        byId.set(acc.id, card);
+      } else {
+        if (statusSeverity(acc.status) > statusSeverity(card.status)) {
+          card.status = acc.status;
+        }
+        if (acc.isActiveDraining) {
+          card.isActiveDraining = true;
+        }
+        if (
+          acc.recentRequests10m !== undefined &&
+          (card.recentRequests10m === undefined || acc.recentRequests10m > card.recentRequests10m)
+        ) {
+          card.recentRequests10m = acc.recentRequests10m;
+        }
+        if (
+          acc.recentRequests1h !== undefined &&
+          (card.recentRequests1h === undefined || acc.recentRequests1h > card.recentRequests1h)
+        ) {
+          card.recentRequests1h = acc.recentRequests1h;
+        }
+        if (acc.cooldowns && acc.cooldowns.length > 0 && card.cooldowns.length === 0) {
+          card.cooldowns = acc.cooldowns.filter(
+            (cd) => Number.isFinite(Date.parse(cd.resetsAt)) && Date.parse(cd.resetsAt) > nowMs,
+          );
+        }
+      }
+
+      if (card.categories.some((c) => c.id === groupId)) {
+        continue;
+      }
+
+      const b5 = findAccountWindowBucket(acc, "5h");
+      const b7 = findAccountWindowBucket(acc, "7d");
+      const grp = acc.groups?.[0];
+
+      card.categories.push({
+        id: groupId,
+        label: formatWideCategoryName(groupId, rawGroupLabel, card.provider),
+        compactLabel: formatCompactCategoryName(groupId, rawGroupLabel),
+        bucket7d: b7,
+        bucket5h: b5,
+        effectiveRemainingPct: acc.effectiveRemainingPct ?? acc.remainingPct,
+        resetAt: acc.resetAt,
+        deltaPct: acc.deltaPct ?? grp?.deltaPct,
+        deltaWindowMin: acc.deltaWindowMin ?? grp?.deltaWindowMin,
+        fallbackMetric: formatAccountMetric(acc),
+      });
+    }
+  }
+
+  for (const card of byId.values()) {
+    card.categories.sort(
+      (a, b) =>
+        categorySortRank(a.id) - categorySortRank(b.id) ||
+        a.label.localeCompare(b.label),
+    );
+  }
+
+  return [...byId.values()];
+}
+
+function renderActiveStrip(
+  active: ActiveUsage | null | undefined,
+  maxWidth: number,
+  g: GlyphSet,
+): string | null {
+  if (!active || !active.model) {
+    return null;
+  }
+  const acct = active.label ? ` (${active.label})` : "";
+  const line = `${g.pin} Active: ${active.model}${acct}`;
+  return truncate(line, maxWidth);
+}
+
 function renderErrorsSection(
   snapshot: QuotaSnapshot,
-  cols: number,
+  maxWidth: number,
   g: GlyphSet,
 ): string[] {
   if (snapshot.errors.length === 0) {
@@ -309,272 +513,321 @@ function renderErrorsSection(
   }
   const lines: string[] = [];
   lines.push("");
-  lines.push(`${g.err} Errors (${snapshot.errors.length}):`);
+  lines.push(truncate(`${g.err} Errors (${snapshot.errors.length}):`, maxWidth));
   for (const err of snapshot.errors) {
-    const line = `  ${err.sourceId} [${err.code}]: ${err.message}`;
-    lines.push(cols < 60 ? truncate(line, cols) : line);
+    lines.push(truncate(`  ${err.sourceId} [${err.code}]: ${err.message}`, maxWidth));
     if (err.hint) {
-      const hintLine = `    hint: ${err.hint}`;
-      lines.push(cols < 60 ? truncate(hintLine, cols) : hintLine);
+      lines.push(truncate(`    hint: ${err.hint}`, maxWidth));
     }
   }
   return lines;
+}
+
+function renderAccountCardsView(
+  snapshot: QuotaSnapshot,
+  opts: RenderOptions | undefined,
+  detailed: boolean,
+): string {
+  const ascii = Boolean(opts?.ascii);
+  const g = getGlyphs(ascii);
+  const cols = getColumns(opts);
+  const nowMs = opts?.nowMs ?? Date.now();
+  const isNarrow = Boolean(opts?.compact) || cols < 58;
+  const maxWidth = isNarrow ? Math.min(cols, 42) : cols;
+
+  const cacheTag = snapshot.fromCache
+    ? snapshot.stale
+      ? "stale"
+      : "cache"
+    : "live";
+
+  const cards = buildAccountCards(snapshot, nowMs);
+  const totalAccounts = cards.length;
+  const healthyAccounts = cards.filter((c) => c.status === "OK").length;
+  const deadAccounts = cards.filter((c) => c.status === "AUTH_DEAD").length;
+
+  const healthTag =
+    snapshot.health === "ok"
+      ? "OK"
+      : snapshot.health === "warn"
+        ? "WARN"
+        : snapshot.health === "dead"
+          ? deadAccounts > 0
+            ? `${deadAccounts} DEAD`
+            : "DEAD"
+          : "ERR";
+
+  const sep = ` ${g.dot} `;
+  const orderedPools = [...snapshot.pools].sort(
+    (a, b) =>
+      a.provider.localeCompare(b.provider) ||
+      categorySortRank(a.modelGroup ?? "") - categorySortRank(b.modelGroup ?? "") ||
+      (a.modelGroup ?? "").localeCompare(b.modelGroup ?? ""),
+  );
+
+  const lines: string[] = [];
+
+  if (isNarrow) {
+    // Narrow / --compact mode: strictly <= min(cols, 42) chars/line, ZERO wrapping
+    const countStr = totalAccounts > 0 ? ` ${healthyAccounts}/${totalAccounts}` : "";
+    lines.push(
+      truncate(
+        `QuotaVane ${healthGlyph(snapshot.health, g)}${countStr} ${healthTag}${sep}${cacheTag}`,
+        maxWidth,
+      ),
+    );
+    if (snapshot.routing) {
+      lines.push(truncate(`Route: ${snapshot.routing.badge}`, maxWidth));
+    }
+    if (orderedPools.length > 0) {
+      const avgParts = orderedPools.map(
+        (p) => `${formatPoolAvgName(p)} ${formatPoolMetric(p)}`,
+      );
+      lines.push(truncate(`Avg: ${avgParts.join(sep)}`, maxWidth));
+    }
+    const activeLine = renderActiveStrip(snapshot.activeUsage, maxWidth, g);
+    if (activeLine) {
+      lines.push(activeLine);
+    }
+
+    if (cards.length === 0) {
+      lines.push(truncate("No quota accounts available.", maxWidth));
+      lines.push(...renderErrorsSection(snapshot, maxWidth, g));
+      return lines.join("\n");
+    }
+
+    for (const card of cards) {
+      const prefix = card.isActiveDraining ? `${g.pin} ` : "";
+      const liveTag = card.isActiveDraining
+        ? card.recentRequests10m && card.recentRequests10m > 0
+          ? ` LIVE(${card.recentRequests10m})`
+          : " LIVE"
+        : "";
+      const stGlyph = ` ${statusGlyph(card.status, g)}`;
+      const labelBudget = Math.max(
+        6,
+        maxWidth - prefix.length - liveTag.length - stGlyph.length,
+      );
+      lines.push(
+        truncate(
+          `${prefix}${truncate(card.label, labelBudget)}${liveTag}${stGlyph}`,
+          maxWidth,
+        ),
+      );
+
+      for (const cat of card.categories) {
+        const b7 = cat.bucket7d;
+        const b5 = cat.bucket5h;
+        const namePart = padRight(cat.compactLabel, 6);
+        let row: string;
+        if (b7 || b5) {
+          const parts: string[] = [];
+          if (b7 && b7.remainingPct !== null) {
+            const winLbl = b7.windowKind === "monthly" ? "mo" : "7d";
+            const rst7 = formatReset(b7.resetAt, nowMs);
+            parts.push(
+              rst7 !== "-"
+                ? `${winLbl}:${Math.round(b7.remainingPct)}% ${rst7}`
+                : `${winLbl}:${Math.round(b7.remainingPct)}%`,
+            );
+          }
+          if (b5 && b5.remainingPct !== null) {
+            const rst5 = formatReset(b5.resetAt, nowMs);
+            const showRst5 = !b7 && rst5 !== "-";
+            parts.push(
+              showRst5
+                ? `5h:${Math.round(b5.remainingPct)}% ${rst5}`
+                : `5h:${Math.round(b5.remainingPct)}%`,
+            );
+          }
+          const body = parts.length > 0 ? parts.join(sep) : cat.fallbackMetric;
+          row = `  ${namePart}  ${body}`;
+          const deltaStr = formatDeltaBadge(cat.deltaPct, cat.deltaWindowMin, g, false);
+          if (deltaStr && row.length + 1 + deltaStr.length <= maxWidth) {
+            row += ` ${deltaStr}`;
+          }
+        } else {
+          row = `  ${namePart}  ${cat.fallbackMetric}`;
+        }
+        lines.push(truncate(row, maxWidth));
+      }
+
+      if (card.cooldowns.length > 0) {
+        const cdStr = card.cooldowns
+          .map((cd) => `${cd.model} (${formatReset(cd.resetsAt, nowMs)})`)
+          .join(", ");
+        lines.push(truncate(`  ${ascii ? "CD:" : "⏳"} ${cdStr}`, maxWidth));
+      }
+    }
+
+    lines.push(...renderErrorsSection(snapshot, maxWidth, g));
+    return lines.join("\n");
+  }
+
+  // Standard / Wide Horizontal-Bar Per-Account Cards (cols >= 58, zero wide wrapped tables)
+  const routingHeader = formatRoutingHeader(snapshot.routing);
+  const countPart = totalAccounts > 0 ? ` ${healthyAccounts}/${totalAccounts}` : "";
+  const headerParts = [
+    `QuotaVane ${healthGlyph(snapshot.health, g)}${countPart} ${healthTag}`,
+    cacheTag,
+  ];
+  if (routingHeader) {
+    headerParts.push(routingHeader);
+  }
+  lines.push(truncate(headerParts.join(sep), maxWidth));
+
+  if (orderedPools.length > 0) {
+    const avgParts = orderedPools.map((p) => {
+      const deadPart = p.deadAccounts > 0 ? ` (${p.deadAccounts} dead)` : "";
+      return `${formatPoolAvgName(p)} ${formatPoolMetric(p)}${deadPart}`;
+    });
+    lines.push(truncate(`Pool Avg: ${avgParts.join(sep)}`, maxWidth));
+  }
+
+  const activeLine = renderActiveStrip(snapshot.activeUsage, maxWidth, g);
+  if (activeLine) {
+    lines.push(activeLine);
+  }
+
+  if (cards.length === 0) {
+    lines.push("No quota accounts available.");
+    lines.push(...renderErrorsSection(snapshot, maxWidth, g));
+    return lines.join("\n");
+  }
+
+  // Pick adaptive horizontal bar width so dual-track lines never overflow cols
+  const barWidth = maxWidth >= 72 ? 10 : maxWidth >= 64 ? 7 : 5;
+  const labelWidth = 13;
+
+  for (const card of cards) {
+    lines.push("");
+    const prefix = card.isActiveDraining ? `${g.pin} ` : "  ";
+    let liveBadge = "";
+    if (card.isActiveDraining) {
+      if (card.recentRequests10m && card.recentRequests10m > 0) {
+        const h1Part =
+          detailed && card.recentRequests1h && card.recentRequests1h > card.recentRequests10m
+            ? `, ${card.recentRequests1h}/1h`
+            : "";
+        liveBadge = `  LIVE (${card.recentRequests10m} req/10m${h1Part})`;
+      } else {
+        liveBadge = "  LIVE";
+      }
+    } else if (detailed && card.recentRequests1h && card.recentRequests1h > 0) {
+      liveBadge = `  (${card.recentRequests1h} req/1h)`;
+    }
+    const statusBadge = `  ${statusGlyph(card.status, g)} ${card.status}`;
+    lines.push(truncate(`${prefix}${card.label}${liveBadge}${statusBadge}`, maxWidth));
+
+    // Pre-build left halves for dual-window rows so vertical divider aligns cleanly per card
+    const builtRows = card.categories.map((cat) => {
+      const b7 = cat.bucket7d;
+      const b5 = cat.bucket5h;
+      const lbl = padRight(truncate(cat.label, labelWidth), labelWidth);
+      const deltaStr = formatDeltaBadge(cat.deltaPct, cat.deltaWindowMin, g, detailed);
+
+      if (b7 && b5) {
+        const win7Lbl = b7.windowKind === "monthly" ? "mo" : "7d";
+        const pct7 = b7.remainingPct !== null ? `${Math.round(b7.remainingPct)}%` : "-";
+        const rst7 = formatReset(b7.resetAt, nowMs);
+        const rst7Part = rst7 !== "-" ? ` (${rst7})` : "";
+        const deltaPart = deltaStr ? ` ${deltaStr}` : "";
+        const left = `  ${lbl}  ${win7Lbl} ${renderBar(b7.remainingPct, barWidth, g)} ${padLeft(pct7, 4)}${rst7Part}${deltaPart}`;
+
+        const pct5 = b5.remainingPct !== null ? `${Math.round(b5.remainingPct)}%` : "-";
+        const rst5 = formatReset(b5.resetAt, nowMs);
+        const showRst5 =
+          rst5 !== "-" && (detailed || (b5.remainingPct !== null && b5.remainingPct < 100));
+        const rst5Part = showRst5 ? ` (${rst5})` : "";
+        const right = `5h ${renderBar(b5.remainingPct, barWidth, g)} ${padLeft(pct5, 4)}${rst5Part}`;
+        return { dual: true as const, left, right };
+      }
+
+      if (b7) {
+        const win7Lbl = b7.windowKind === "monthly" ? "mo" : "7d";
+        const pct7 = b7.remainingPct !== null ? `${Math.round(b7.remainingPct)}%` : "-";
+        const rst7 = formatReset(b7.resetAt, nowMs);
+        const rst7Part = rst7 !== "-" ? ` (${rst7})` : "";
+        const deltaPart = deltaStr ? ` ${deltaStr}` : "";
+        return {
+          dual: false as const,
+          line: `  ${lbl}  ${win7Lbl} ${renderBar(b7.remainingPct, barWidth, g)} ${padLeft(pct7, 4)}${rst7Part}${deltaPart}`,
+        };
+      }
+
+      if (b5) {
+        const pct5 = b5.remainingPct !== null ? `${Math.round(b5.remainingPct)}%` : "-";
+        const rst5 = formatReset(b5.resetAt, nowMs);
+        const rst5Part = rst5 !== "-" ? ` (${rst5})` : "";
+        const deltaPart = deltaStr ? ` ${deltaStr}` : "";
+        return {
+          dual: false as const,
+          line: `  ${lbl}  5h ${renderBar(b5.remainingPct, barWidth, g)} ${padLeft(pct5, 4)}${rst5Part}${deltaPart}`,
+        };
+      }
+
+      if (cat.effectiveRemainingPct !== null) {
+        const pct = `${Math.round(cat.effectiveRemainingPct)}%`;
+        const rst = formatReset(cat.resetAt, nowMs);
+        const rstPart = rst !== "-" ? ` (${rst})` : "";
+        const deltaPart = deltaStr ? ` ${deltaStr}` : "";
+        return {
+          dual: false as const,
+          line: `  ${lbl}  ${renderBar(cat.effectiveRemainingPct, barWidth, g)} ${padLeft(pct, 4)}${rstPart}${deltaPart}`,
+        };
+      }
+
+      return {
+        dual: false as const,
+        line: `  ${lbl}  ${cat.fallbackMetric}`,
+      };
+    });
+
+    const maxLeftWidth = builtRows.reduce(
+      (max, r) => (r.dual ? Math.max(max, r.left.length) : max),
+      0,
+    );
+
+    for (const row of builtRows) {
+      if (row.dual) {
+        const paddedLeft = padRight(row.left, maxLeftWidth);
+        const full = `${paddedLeft} ${g.vbar} ${row.right}`;
+        if (full.length <= maxWidth) {
+          lines.push(full);
+        } else {
+          // Drop alignment padding if tight, then truncate safely
+          const tight = `${row.left} ${g.vbar} ${row.right}`;
+          lines.push(truncate(tight, maxWidth));
+        }
+      } else {
+        lines.push(truncate(row.line, maxWidth));
+      }
+    }
+
+    if (card.cooldowns.length > 0) {
+      const cdStr = card.cooldowns
+        .map((cd) => `${cd.model} (${formatReset(cd.resetsAt, nowMs)})`)
+        .join(", ");
+      lines.push(truncate(`  ${g.cooldown} ${cdStr}`, maxWidth));
+    }
+  }
+
+  lines.push(...renderErrorsSection(snapshot, maxWidth, g));
+  return lines.join("\n");
 }
 
 export function renderDefault(
   snapshot: QuotaSnapshot,
   opts?: RenderOptions,
 ): string {
-  const ascii = Boolean(opts?.ascii);
-  const g = getGlyphs(ascii);
-  const cols = getColumns(opts);
-  const nowMs = opts?.nowMs ?? Date.now();
-  const lines: string[] = [];
-
-  const cacheTag = snapshot.fromCache
-    ? snapshot.stale
-      ? "stale"
-      : "cache"
-    : "live";
-
-  const activeLine = renderActiveStrip(snapshot.activeUsage, cols, g);
-
-  if (cols < 60) {
-    // Compact mobile layout (Termius, < 60 cols)
-    const header = truncate(
-      `QuotaVane ${healthGlyph(snapshot.health, g)} [${cacheTag}]`,
-      cols,
-    );
-    lines.push(header);
-    if (activeLine) {
-      lines.push(activeLine);
-    }
-    lines.push(g.rule.repeat(Math.min(cols, 36)));
-
-    if (snapshot.pools.length === 0) {
-      lines.push("No quota pools available.");
-    } else {
-      for (const pool of snapshot.pools) {
-        const icon = healthGlyph(pool.health, g);
-        const family = getPoolFamilyLabel(pool);
-        const ratio = `${pool.healthyAccounts}/${pool.totalAccounts}`;
-        const w5 = findWindowSummary(pool, "5h");
-        const w7 = findWindowSummary(pool, "7d");
-        const rst = formatReset(
-          pool.soonestResetAt ?? w5?.soonestResetAt ?? w7?.soonestResetAt ?? null,
-          nowMs,
-        );
-        const rstPart =
-          rst !== "-" ? ` ${ascii ? rst : `${g.reset}${rst}`}` : "";
-
-        if (w5 || w7) {
-          const winParts: string[] = [];
-          if (w5 && w5.averageRemainingPct !== null) {
-            winParts.push(`5h:${Math.round(w5.averageRemainingPct)}%`);
-          }
-          if (w7 && w7.averageRemainingPct !== null) {
-            winParts.push(`${w7.window}:${Math.round(w7.averageRemainingPct)}%`);
-          }
-          const winText =
-            winParts.length > 0 ? winParts.join(" ") : formatPoolMetric(pool);
-          const deadTag = pool.deadAccounts > 0 ? ` ${pool.deadAccounts}!` : "";
-          const row = `${icon} ${family} ${ratio}${deadTag} ${winText}${rstPart}`;
-          lines.push(truncate(row, cols));
-        } else {
-          const metric = formatPoolMetric(pool);
-          const deadTag = pool.deadAccounts > 0 ? ` ${pool.deadAccounts}!` : "";
-          const row = `${icon} ${family} ${ratio}${deadTag} ${metric}${rstPart}`;
-          lines.push(truncate(row, cols));
-        }
-      }
-    }
-
-    lines.push(...renderErrorsSection(snapshot, cols, g));
-    return lines.join("\n");
-  }
-
-  // Wide aligned desktop table (Kitty / >= 60 cols)
-  const tableWidth = Math.min(Math.max(cols, 60), 92);
-  lines.push(
-    `QuotaVane ${healthGlyph(snapshot.health, g)}  [${snapshot.health.toUpperCase()} | ${cacheTag}]`,
-  );
-  if (activeLine) {
-    lines.push(activeLine);
-  }
-  lines.push(g.rule.repeat(tableWidth));
-  lines.push(
-    `${padRight("MODEL FAMILY", 14)} ${padRight("ACCTS", 8)} ${padRight("BOTTLENECK", 16)} ${padRight("5H", 13)} ${padRight("7D", 13)} STATUS`,
-  );
-  lines.push(g.rule.repeat(tableWidth));
-
-  if (snapshot.pools.length === 0) {
-    lines.push("No quota pools available.");
-  } else {
-    for (const pool of snapshot.pools) {
-      const icon = healthGlyph(pool.health, g);
-      const family = getPoolFamilyLabel(pool);
-      const eff = getPoolEffectivePct(pool);
-      const bottleneckCell =
-        eff !== null
-          ? `${renderBar(eff, 10, g)} ${padLeft(`${Math.round(eff)}%`, 4)}`
-          : formatPoolMetric(pool);
-      const accts =
-        pool.deadAccounts > 0
-          ? `${pool.healthyAccounts}/${pool.totalAccounts}(${pool.deadAccounts}!)`
-          : `${pool.healthyAccounts}/${pool.totalAccounts}`;
-      const w5 = findWindowSummary(pool, "5h");
-      const w7 = findWindowSummary(pool, "7d");
-      const cell5h = formatWindowCell(w5, nowMs, g, ascii);
-      const cell7d = formatWindowCell(w7, nowMs, g, ascii);
-      const statusText =
-        pool.deadAccounts > 0
-          ? `${icon} ${pool.deadAccounts} DEAD`
-          : pool.health === "warn" && pool.bottleneckWindow
-            ? `${icon} WARN (${pool.bottleneckWindow})`
-            : `${icon} ${pool.health.toUpperCase()}`;
-
-      lines.push(
-        `${padRight(family, 14)} ${padRight(accts, 8)} ${padRight(bottleneckCell, 16)} ${padRight(cell5h, 13)} ${padRight(cell7d, 13)} ${statusText}`,
-      );
-    }
-  }
-
-  lines.push(...renderErrorsSection(snapshot, cols, g));
-  return lines.join("\n");
+  return renderAccountCardsView(snapshot, opts, false);
 }
 
 export function renderAll(
   snapshot: QuotaSnapshot,
   opts?: RenderOptions,
 ): string {
-  const ascii = Boolean(opts?.ascii);
-  const g = getGlyphs(ascii);
-  const cols = getColumns(opts);
-  const nowMs = opts?.nowMs ?? Date.now();
-  const lines: string[] = [];
-
-  const cacheTag = snapshot.fromCache
-    ? snapshot.stale
-      ? "stale"
-      : "cache"
-    : "live";
-
-  const activeLine = renderActiveStrip(snapshot.activeUsage, cols, g);
-
-  if (cols < 60) {
-    lines.push(
-      truncate(
-        `QuotaVane ALL ${healthGlyph(snapshot.health, g)} [${cacheTag}]`,
-        cols,
-      ),
-    );
-    if (activeLine) {
-      lines.push(activeLine);
-    }
-    lines.push(g.rule.repeat(Math.min(cols, 36)));
-
-    if (snapshot.pools.length === 0) {
-      lines.push("No accounts available.");
-    } else {
-      for (const pool of snapshot.pools) {
-        const family = getPoolFamilyLabel(pool);
-        lines.push(
-          truncate(
-            `[${family}] ${formatPoolMetric(pool)} (${pool.healthyAccounts}/${pool.totalAccounts})`,
-            cols,
-          ),
-        );
-        for (const acc of pool.accounts) {
-          const icon = statusGlyph(acc.status, g);
-          const drainMark = acc.isActiveDraining ? (ascii ? "*" : g.pin) : "";
-          const b5 = findAccountWindowBucket(acc, "5h");
-          const b7 = findAccountWindowBucket(acc, "7d");
-          let metricPart: string;
-          if (b5 || b7) {
-            const parts: string[] = [];
-            if (b5 && b5.remainingPct !== null) {
-              parts.push(`5h:${Math.round(b5.remainingPct)}%`);
-            }
-            if (b7 && b7.remainingPct !== null) {
-              parts.push(`${b7.windowKind ?? "7d"}:${Math.round(b7.remainingPct)}%`);
-            }
-            metricPart = parts.length > 0 ? parts.join(" ") : formatAccountMetric(acc);
-          } else {
-            metricPart = formatAccountMetric(acc);
-          }
-          const rst = formatReset(acc.resetAt, nowMs);
-          const rstPart =
-            rst !== "-" ? ` ${ascii ? rst : `${g.reset}${rst}`}` : "";
-          const prefix = `${drainMark}${icon}`;
-          const labelBudget = Math.max(
-            6,
-            cols - metricPart.length - rstPart.length - prefix.length - 4,
-          );
-          lines.push(
-            truncate(
-              ` ${prefix} ${truncate(acc.label, labelBudget)} ${metricPart}${rstPart}`,
-              cols,
-            ),
-          );
-        }
-      }
-    }
-
-    lines.push(...renderErrorsSection(snapshot, cols, g));
-    return lines.join("\n");
-  }
-
-  const tableWidth = Math.min(Math.max(cols, 60), 96);
-  lines.push(
-    `QuotaVane Accounts ${healthGlyph(snapshot.health, g)}  [${snapshot.health.toUpperCase()} | ${cacheTag}]`,
-  );
-  if (activeLine) {
-    lines.push(activeLine);
-  }
-  lines.push(g.rule.repeat(tableWidth));
-
-  if (snapshot.pools.length === 0) {
-    lines.push("No accounts available.");
-  } else {
-    for (const pool of snapshot.pools) {
-      const family = getPoolFamilyLabel(pool);
-      const provTag =
-        family.toLowerCase() !== pool.provider.toLowerCase()
-          ? ` [${pool.provider}]`
-          : "";
-      lines.push(
-        `${family.toUpperCase()}${provTag}  (${pool.healthyAccounts}/${pool.totalAccounts} ok${pool.deadAccounts > 0 ? `, ${pool.deadAccounts} dead` : ""})`,
-      );
-      for (const acc of pool.accounts) {
-        const icon = statusGlyph(acc.status, g);
-        const eff = acc.effectiveRemainingPct ?? acc.remainingPct;
-        const metric = formatAccountMetric(acc);
-        const bar = renderBar(eff, 10, g);
-        const b5 = findAccountWindowBucket(acc, "5h");
-        const b7 = findAccountWindowBucket(acc, "7d");
-        const w5Str =
-          b5 && b5.remainingPct !== null ? `5h:${Math.round(b5.remainingPct)}%` : "5h:-";
-        const w7Str =
-          b7 && b7.remainingPct !== null
-            ? `${b7.windowKind === "monthly" ? "mo" : "7d"}:${Math.round(b7.remainingPct)}%`
-            : "7d:-";
-        const splitStr = b5 || b7 ? `${padRight(w5Str, 8)} ${padRight(w7Str, 8)}` : padRight("-", 17);
-        const rst = formatReset(acc.resetAt, nowMs);
-        const drainPrefix = acc.isActiveDraining ? `${g.pin} ` : "  ";
-        const drainBadge = acc.isActiveDraining ? " [ACTIVE]" : "";
-        lines.push(
-          `${drainPrefix}${padRight(acc.label, 22)} ${padLeft(metric, 9)} ${bar}  ${splitStr} ${padRight(rst, 7)} ${icon} ${acc.status}${drainBadge}`,
-        );
-      }
-      lines.push("");
-    }
-    if (lines[lines.length - 1] === "") {
-      lines.pop();
-    }
-  }
-
-  lines.push(...renderErrorsSection(snapshot, cols, g));
-  return lines.join("\n");
+  return renderAccountCardsView(snapshot, opts, true);
 }
 
 export function renderOneline(

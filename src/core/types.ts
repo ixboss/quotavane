@@ -57,6 +57,18 @@ export interface QuotaBucket {
   windowKind?: WindowKind;
 }
 
+export interface ModelCooldown {
+  model: string;
+  resetsAt: string;
+}
+
+export interface RoutingInfo {
+  strategy?: string;
+  sessionAffinity?: boolean;
+  sessionAffinityTtl?: string;
+  badge: string;
+}
+
 export interface ModelGroup {
   id: string;
   name: string;
@@ -64,6 +76,8 @@ export interface ModelGroup {
   bottleneckWindow: string | null;
   soonestResetAt: string | null;
   status: AccountStatus;
+  deltaPct?: number | null;
+  deltaWindowMin?: number | null;
   buckets: QuotaBucket[];
 }
 
@@ -111,6 +125,11 @@ export interface AccountQuota {
   isActiveDraining?: boolean;
   lastActiveAt?: string | null;
   activeModel?: string | null;
+  recentRequests10m?: number;
+  recentRequests1h?: number;
+  cooldowns?: ModelCooldown[];
+  deltaPct?: number | null;
+  deltaWindowMin?: number | null;
   error?: SourceError;
 }
 
@@ -146,6 +165,7 @@ export interface QuotaSnapshot {
   stale: boolean;
   health: HealthLevel;
   activeUsage?: ActiveUsage | null;
+  routing?: RoutingInfo;
   pools: QuotaPool[];
   errors: SourceError[];
   shortText: string;
@@ -156,6 +176,7 @@ export interface SourceFetchResult {
   sourceKind: SourceKind;
   accounts: InternalAccountQuota[];
   errors: SourceError[];
+  routing?: RoutingInfo;
   retryAfterAt?: string | null;
   managementAuthRejected?: {
     httpStatus: number;

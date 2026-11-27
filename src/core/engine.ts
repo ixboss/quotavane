@@ -5,11 +5,13 @@ import {
   readCache,
   writeCacheAtomic,
   type AuthLatchEntry,
+  type BurnBaselineEntry,
   type CacheEnvelope,
 } from "./cache.js";
 import {
   collectSecrets,
   createSecretRedactor,
+  disambiguateAccountLabels,
   getAppPaths,
   loadConfig,
 } from "./config.js";
@@ -32,6 +34,7 @@ import {
   type QuotaSnapshot,
   type QuotaSource,
   type QvaneConfig,
+  type RoutingInfo,
   type SourceError,
   type SourceKind,
   type WindowSummary,
@@ -197,6 +200,16 @@ function normalizeAccountGroups(
   if (effectiveRemainingPct === null && acc.remainingPct !== null) {
     effectiveRemainingPct = acc.remainingPct;
   }
+  const bottleneckBucket = bottleneckWindow
+    ? acc.buckets.find(
+        (b) =>
+          ((b.windowKind && b.windowKind !== "unknown"
+            ? b.windowKind
+            : (b.window ?? b.id)) === bottleneckWindow) &&
+          b.resetAt !== null &&
+          Number.isFinite(Date.parse(b.resetAt)),
+      )
+    : undefined;
   const resetDates = acc.buckets
     .map((b) => b.resetAt)
     .concat(acc.resetAt)
@@ -218,8 +231,10 @@ function normalizeAccountGroups(
       name: inferred.name,
       effectiveRemainingPct,
       bottleneckWindow,
-      soonestResetAt: resetDates[0] ?? null,
+      soonestResetAt: bottleneckBucket?.resetAt ?? resetDates[0] ?? null,
       status,
+      ...(acc.deltaPct !== undefined ? { deltaPct: acc.deltaPct } : {}),
+      ...(acc.deltaWindowMin !== undefined ? { deltaWindowMin: acc.deltaWindowMin } : {}),
       buckets: acc.buckets,
     },
   ];
@@ -288,20 +303,60 @@ function computeWindowSummaries(accounts: AccountQuota[]): WindowSummary[] {
 
 export function resolveActiveUsage(accounts: AccountQuota[]): ActiveUsage | null {
   let winner: AccountQuota | null = null;
+  let winnerReq10m = -1;
   let winnerMs = -Infinity;
+  let winnerReq1h = -1;
 
   for (const acc of accounts) {
-    if (acc.lastActiveAt) {
-      const ts = Date.parse(acc.lastActiveAt);
-      if (Number.isFinite(ts) && ts > winnerMs) {
-        winnerMs = ts;
-        winner = acc;
-      }
+    const req10m = acc.recentRequests10m ?? 0;
+    const req1h = acc.recentRequests1h ?? 0;
+    const ts = acc.lastActiveAt ? Date.parse(acc.lastActiveAt) : Number.NaN;
+    const hasSignal =
+      req10m > 0 ||
+      acc.isActiveDraining === true ||
+      Number.isFinite(ts);
+    if (!hasSignal) {
+      continue;
     }
-  }
 
-  if (!winner) {
-    winner = accounts.find((a) => a.isActiveDraining === true) ?? null;
+    if (!winner) {
+      winner = acc;
+      winnerReq10m = req10m;
+      winnerMs = Number.isFinite(ts) ? ts : -Infinity;
+      winnerReq1h = req1h;
+      continue;
+    }
+
+    // Prefer accounts with live 10m traffic (highest 10m count wins)
+    if (req10m !== winnerReq10m) {
+      if (req10m > winnerReq10m) {
+        winner = acc;
+        winnerReq10m = req10m;
+        winnerMs = Number.isFinite(ts) ? ts : -Infinity;
+        winnerReq1h = req1h;
+      }
+      continue;
+    }
+
+    // Next compare explicit lastActiveAt timestamp
+    const curMs = Number.isFinite(ts) ? ts : -Infinity;
+    if (curMs !== winnerMs) {
+      if (curMs > winnerMs) {
+        winner = acc;
+        winnerReq10m = req10m;
+        winnerMs = curMs;
+        winnerReq1h = req1h;
+      }
+      continue;
+    }
+
+    // Next compare 1h traffic
+    if (req1h > winnerReq1h) {
+      winner = acc;
+      winnerReq10m = req10m;
+      winnerMs = curMs;
+      winnerReq1h = req1h;
+    }
   }
 
   if (!winner) {
@@ -392,6 +447,8 @@ export function aggregatePools(
         resetAt: grp.soonestResetAt ?? acc.resetAt,
         buckets: grp.buckets,
         groups: [grp],
+        ...(grp.deltaPct !== undefined ? { deltaPct: grp.deltaPct } : {}),
+        ...(grp.deltaWindowMin !== undefined ? { deltaWindowMin: grp.deltaWindowMin } : {}),
         ...(isDrainingInGroup ? { isActiveDraining: true } : { isActiveDraining: undefined }),
       });
     }
@@ -501,12 +558,15 @@ export function aggregatePools(
       }
     }
 
+    const bottleneckSummary = bottleneckWindow
+      ? windowSummaries.find((w) => w.window === bottleneckWindow)
+      : undefined;
     const resetDates = group
       .map((a) => a.resetAt)
       .concat(windowSummaries.map((w) => w.soonestResetAt))
       .filter((v): v is string => v !== null && Number.isFinite(Date.parse(v)))
       .sort((a, b) => Date.parse(a) - Date.parse(b));
-    const soonestResetAt = resetDates[0] ?? null;
+    const soonestResetAt = bottleneckSummary?.soonestResetAt ?? resetDates[0] ?? null;
 
     let health: HealthLevel;
     if (deadAccounts > 0) {
@@ -722,6 +782,97 @@ function stripRawLabel(acc: InternalAccountQuota): AccountQuota {
   return publicAcc;
 }
 
+const BURN_BASELINE_MAX_AGE_MS = 24 * 3600 * 1000;
+
+export function applyBurnDeltas(
+  accounts: AccountQuota[],
+  prevCache: CacheEnvelope,
+  fetchedAtMs: number,
+): Record<string, BurnBaselineEntry> {
+  const priorBaselines: Record<string, BurnBaselineEntry> = {};
+
+  // Seed baselines from prior cached snapshot if burnBaselines weren't stored yet
+  if (prevCache.snapshot) {
+    const prevFetchedMs = Date.parse(prevCache.snapshot.fetchedAt);
+    if (Number.isFinite(prevFetchedMs)) {
+      for (const pool of prevCache.snapshot.pools) {
+        const groupId = pool.modelGroup ?? pool.provider.toLowerCase();
+        for (const acc of pool.accounts) {
+          const pct = acc.effectiveRemainingPct ?? acc.remainingPct;
+          if (pct !== null && pct !== undefined && Number.isFinite(pct)) {
+            priorBaselines[`${acc.id}::${groupId}`] = { pct, atMs: prevFetchedMs };
+          }
+        }
+      }
+    }
+  }
+
+  // Overlay persisted burnBaselines (which preserve quiet-period start timestamps)
+  if (prevCache.burnBaselines) {
+    for (const [k, v] of Object.entries(prevCache.burnBaselines)) {
+      if (
+        Number.isFinite(v.pct) &&
+        Number.isFinite(v.atMs) &&
+        fetchedAtMs - v.atMs <= BURN_BASELINE_MAX_AGE_MS
+      ) {
+        priorBaselines[k] = v;
+      }
+    }
+  }
+
+  const nextBaselines: Record<string, BurnBaselineEntry> = { ...priorBaselines };
+
+  const computeDelta = (
+    key: string,
+    currPct: number,
+  ): { deltaPct?: number; deltaWindowMin?: number } => {
+    const prev = priorBaselines[key];
+    if (prev && fetchedAtMs > prev.atMs) {
+      const diff = Math.round((currPct - prev.pct) * 10) / 10;
+      const elapsedMin = Math.max(1, Math.round((fetchedAtMs - prev.atMs) / 60_000));
+      if (diff !== 0) {
+        nextBaselines[key] = { pct: currPct, atMs: fetchedAtMs };
+        return { deltaPct: diff, deltaWindowMin: elapsedMin };
+      }
+      // Unchanged: keep older baseline up to 24h so eventual drops report accurate window
+      if (fetchedAtMs - prev.atMs > BURN_BASELINE_MAX_AGE_MS) {
+        nextBaselines[key] = { pct: currPct, atMs: fetchedAtMs };
+      }
+      return {};
+    }
+    nextBaselines[key] = { pct: currPct, atMs: fetchedAtMs };
+    return {};
+  };
+
+  for (const acc of accounts) {
+    if (acc.groups && acc.groups.length > 0) {
+      for (const grp of acc.groups) {
+        if (grp.effectiveRemainingPct === null || !Number.isFinite(grp.effectiveRemainingPct)) {
+          continue;
+        }
+        const key = `${acc.id}::${grp.id}`;
+        const { deltaPct, deltaWindowMin } = computeDelta(key, grp.effectiveRemainingPct);
+        if (deltaPct !== undefined && deltaWindowMin !== undefined) {
+          grp.deltaPct = deltaPct;
+          grp.deltaWindowMin = deltaWindowMin;
+        }
+      }
+    } else {
+      const pct = acc.effectiveRemainingPct ?? acc.remainingPct;
+      if (pct !== null && pct !== undefined && Number.isFinite(pct)) {
+        const key = `${acc.id}::${acc.provider.toLowerCase()}`;
+        const { deltaPct, deltaWindowMin } = computeDelta(key, pct);
+        if (deltaPct !== undefined && deltaWindowMin !== undefined) {
+          acc.deltaPct = deltaPct;
+          acc.deltaWindowMin = deltaWindowMin;
+        }
+      }
+    }
+  }
+
+  return nextBaselines;
+}
+
 function hasLatchedKeyChanged(
   cache: CacheEnvelope,
   sources: QuotaSource[],
@@ -927,6 +1078,7 @@ export async function getQuotaSnapshot(
 
     const allInternalAccounts: InternalAccountQuota[] = [...preservedAccounts];
     const allErrors: SourceError[] = [...blockedErrors];
+    let routing: RoutingInfo | undefined;
 
     for (let i = 0; i < settled.length; i++) {
       const outcome = settled[i]!;
@@ -948,6 +1100,9 @@ export async function getQuotaSnapshot(
       const result = outcome.value;
       allInternalAccounts.push(...result.accounts);
       allErrors.push(...result.errors);
+      if (!routing && result.routing) {
+        routing = result.routing;
+      }
 
       if (result.managementAuthRejected) {
         nextAuthLatch[src.id] = {
@@ -967,15 +1122,23 @@ export async function getQuotaSnapshot(
       }
     }
 
+    if (!routing && preservedAccounts.length > 0 && latestCache.snapshot?.routing) {
+      routing = latestCache.snapshot.routing;
+    }
+
+    const disambiguatedLabels = disambiguateAccountLabels(allInternalAccounts);
     const rawLabels: Record<string, string> = {};
     const publicAccounts: AccountQuota[] = [];
     for (const acc of allInternalAccounts) {
       rawLabels[acc.id] = acc.rawLabel;
-      publicAccounts.push(stripRawLabel(acc));
+      const stripped = stripRawLabel(acc);
+      stripped.label = disambiguatedLabels.get(acc.id) ?? stripped.label;
+      publicAccounts.push(stripped);
     }
 
-    const activeUsage = resolveActiveUsage(publicAccounts);
     const fetchedAtMs = now();
+    const nextBurnBaselines = applyBurnDeltas(publicAccounts, latestCache, fetchedAtMs);
+    const activeUsage = resolveActiveUsage(publicAccounts);
     const fetchedAtIso = new Date(fetchedAtMs).toISOString();
     const pools = aggregatePools(publicAccounts, config.warnThresholdPct);
     const health = computeOverallHealth(pools, allErrors);
@@ -989,6 +1152,7 @@ export async function getQuotaSnapshot(
       stale: false,
       health,
       ...(activeUsage ? { activeUsage } : {}),
+      ...(routing ? { routing } : {}),
       pools,
       errors: allErrors,
       shortText,
@@ -1000,6 +1164,7 @@ export async function getQuotaSnapshot(
       rawLabels,
       retryAfterBySource: nextRetryAfter,
       authLatchBySource: nextAuthLatch,
+      burnBaselines: nextBurnBaselines,
     };
     writeCacheAtomic(cacheFile, nextEnvelope);
 

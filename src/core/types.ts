@@ -1,6 +1,6 @@
 export const CONFIG_VERSION = 1 as const;
 export const SCHEMA_VERSION = 1 as const;
-export const APP_VERSION = "1.0.0" as const;
+export const APP_VERSION = "1.0.1" as const;
 
 export const DEFAULT_COOLDOWN_SECONDS = 90;
 export const MIN_COOLDOWN_SECONDS = 60;
@@ -22,6 +22,7 @@ export type AccountStatus =
   | "EXHAUSTED"
   | "RATE_LIMITED"
   | "AUTH_DEAD"
+  | "DISABLED"
   | "UNKNOWN"
   | "ERR";
 
@@ -116,6 +117,7 @@ export interface AccountQuota {
   provider: string;
   label: string;
   status: AccountStatus;
+  disabled?: boolean;
   remainingPct: number | null;
   effectiveRemainingPct?: number | null;
   bottleneckWindow?: string | null;
@@ -192,6 +194,14 @@ export interface SourceFetchResult {
   };
 }
 
+export interface StaggerOptions {
+  concurrency?: number;
+  jitterMinMs?: number;
+  jitterMaxMs?: number;
+  random?: () => number;
+  sleep?: (ms: number) => Promise<void>;
+}
+
 export interface QuotaSourceContext {
   redact: (text: string) => string;
   timeoutMs: number;
@@ -199,6 +209,7 @@ export interface QuotaSourceContext {
   cooldownSeconds?: number;
   now: () => number;
   fetchImpl: typeof fetch;
+  stagger?: StaggerOptions;
 }
 
 export interface QuotaSource {

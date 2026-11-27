@@ -520,7 +520,7 @@ describe("Wave 7 v1.0.0 Flagship Polish", () => {
         /systemctl --user daemon-reload && systemctl --user enable --now quotavane-serve\.service/,
       );
 
-      // 4. Version is bumped to 1.0.0
+      // 4. Version is bumped to >= 1.0.0
       const verOut: string[] = [];
       assert.equal(
         await runCli(["--version"], {
@@ -530,8 +530,8 @@ describe("Wave 7 v1.0.0 Flagship Polish", () => {
         }),
         0,
       );
-      assert.equal(APP_VERSION, "1.0.0");
-      assert.equal(verOut.join(""), "quotavane 1.0.0");
+      assert.match(APP_VERSION, /^1\.0\.\d+$/);
+      assert.equal(verOut.join(""), `quotavane ${APP_VERSION}`);
     } finally {
       fs.rmSync(tmpHome, { recursive: true, force: true });
     }

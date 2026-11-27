@@ -71,7 +71,7 @@ qvane install opencode
 Generate a hardened user **systemd** service (`~/.config/systemd/user/quotavane-serve.service`) bound to loopback or your Tailscale IP (refuses `0.0.0.0` without `--allow-lan`, reads secrets strictly from `0600` config/env, and never mutates systemd unless `--enable` is passed):
 
 ```bash
-qvane install systemd --host 100.64.0.10 --port 29390
+qvane install systemd --host 100.x.y.z --port 29390
 systemctl --user daemon-reload && systemctl --user enable --now quotavane-serve.service
 ```
 
@@ -85,12 +85,12 @@ Desktop (`qvane`, ANSI colored on TTY, respects `NO_COLOR` / `--no-color`):
 QuotaVane ▲ 6/6 OK · 1 LOW · live · Routing: round-robin (sticky 1h)
 Pool Avg: Gemini 88% · Claude & GPT 72%
 
-▶ ho***1@gmail.com  LIVE (12 req/10m)  ● OK
+▶ al***1@example.com  RECENT (12 req/10m)  ● OK
   Gemini Models  7d █████████░  86% (5d16h) │ 5h ██████████ 100%
   Claude & GPT   7d █████░░░░░  50% (5d17h) │ 5h ██████████ 100%
   ⏳ Cooldown: gemini-4-neon (18m)
 
-  ho***2@gmail.com  ▲ EXHAUSTED
+  al***2@example.com  ▲ EXHAUSTED
   Gemini Models  7d ██████████ 100% (5d16h) │ 5h ██████████ 100%
   Claude & GPT   7d ░░░░░░░░░░   0% (2d4h)  │ 5h ██████████ 100%
 ```
@@ -101,7 +101,7 @@ Mobile / Termius 40-col (`qvane --compact`, strictly `<=42` visible chars/line w
 QuotaVane ▲ 6/6 OK · 1 LOW · live
 Route: round-robin · sticky 1h
 Avg: Gemini 88% · Claude & GPT 72%
-▶ ho***1@gmail.com LIVE(12) ●
+▶ al***1@example.com RECENT(12) ●
   Gemini ████░ 7d:86% 5d16h · 5h:100%
   Claude ███░░ 7d:50% 5d17h · 5h:100%
 ```
@@ -145,11 +145,11 @@ QuotaVane is engineered defensively so monitoring can never cause outages or lea
 
 1. **No Secrets on CLI Flags** — Passing `--key`, `--api-key`, `--token`, `--secret`, `-k`, etc. immediately exits with code `2` so secrets never leak into `ps` or shell history. Use environment variables (`QVANE_CPA_KEY`, `QVANE_OPENROUTER_KEY`, `QVANE_DEEPSEEK_KEY`, `QVANE_SERVE_TOKEN`) or the `0600` config file.
 2. **Secret-Safe Errors & Redaction** — Configured secrets and auth headers (`Authorization: Bearer ...`, `X-Management-Key: ...`) are scrubbed to `[REDACTED]`. Malformed `config.json` throws a fixed `"Config file is not valid JSON"` message without ever quoting raw file contents.
-3. **Privacy-First Masking** — Account emails mask to `h***@gmail.com` and opaque labels mask to `ag-01` everywhere by default (CLI, cache, JSON, Mini-PWA). Unmasking requires explicit `--reveal` (and `--allow-reveal` on `qvane serve`).
+3. **Privacy-First Masking** — Account emails mask to `a***@example.com` and opaque labels mask to `ag-01` everywhere by default (CLI, cache, JSON, Mini-PWA). Unmasking requires explicit `--reveal` (and `--allow-reveal` on `qvane serve`).
 4. **1-Strike Management Auth Latch** — On a single `401`/`403` from CLIProxyAPI management endpoints, QuotaVane latches the SHA-256 hash of that rejected key and blocks further HTTP calls until the key actually changes — preventing CLIProxyAPI's 30-minute lockout.
-5. **Strict Rate-Limit Circuit Breaker** — Enforces a `>=60s` local cooldown floor, honors server `Retry-After` headers, and applies a `>=60s` (`max(60s, cooldownSeconds)`) fallback backoff when HTTP `429` arrives without `Retry-After`. `--refresh` can never bypass active rate-limit backoff.
+5. **Anti-Burst Staggered Fetching & Rate-Limit Circuit Breaker** — Skips `disabled: true` credentials without any upstream call, fetches active accounts in bounded staggered batches (max concurrency `2` with `250–600ms` randomized jitter), enforces a `>=60s` local cooldown floor, honors server `Retry-After` headers, and applies a `>=60s` (`max(60s, cooldownSeconds)`) fallback backoff on HTTP `429`. `--refresh` can never bypass active rate-limit backoff.
 6. **Atomic Cache & Lockfile with Safe Dead-PID Reclaim** — Cache writes use atomic `tmp + chmod 0600 + rename`. Concurrent callers coordinate via an exclusive `wx` lockfile; stale/dead-PID locks are reclaimed atomically via `rename → verify → unlink` so a live holder's lock is never deleted.
-7. **Hardened `qvane serve` Mini-PWA** — Binds to `127.0.0.1:29390` by default (refuses non-loopback hosts without explicit `--allow-lan`), requires a dedicated `QVANE_SERVE_TOKEN` verified with `crypto.timingSafeEqual`, throttles failed auth attempts per IP, sends `Cache-Control: no-store` + strict CSP, ships in `<15 KB` (~13.7 KB) inline HTML with zero external assets and zero Service Worker.
+7. **Hardened `qvane serve` Mini-PWA** — Binds to `127.0.0.1:29390` by default (refuses non-loopback hosts without explicit `--allow-lan`), requires a dedicated `QVANE_SERVE_TOKEN` verified with `crypto.timingSafeEqual`, throttles failed auth attempts per IP, sends `Cache-Control: no-store` + strict CSP, supports optional local-only `QVANE_LIVE_STATUS_URL` (`GET /api/live.json`) for real-time in-flight status without touching upstream quota endpoints, and ships in `<15 KB` raw inline HTML with zero external assets and zero Service Worker.
 8. **Fail-Safe OpenCode 2 TUI Plugin** — Renders strictly to ephemeral toast/dialog surfaces (zero LLM context injection) and catches any throwing toast/dialog safely so OpenCode never crashes.
 
 ---

@@ -38,6 +38,7 @@ import {
   type RoutingInfo,
   type SourceError,
   type SourceKind,
+  type StaggerOptions,
   type WindowSummary,
 } from "./types.js";
 
@@ -53,6 +54,7 @@ export interface EngineOptions {
   now?: () => number;
   fetchImpl?: typeof fetch;
   staleLockMs?: number;
+  stagger?: StaggerOptions;
 }
 
 export interface StatuslineResult {
@@ -102,6 +104,9 @@ export function accountSortTier(acc: {
   if (acc.status === "ERR" || acc.status === "UNKNOWN") {
     return 1;
   }
+  if (acc.status === "DISABLED") {
+    return 4;
+  }
   if (acc.isActiveDraining === true) {
     return 2;
   }
@@ -141,6 +146,9 @@ export function summarizeAccountHealth(pools: QuotaPool[]): AccountHealthCounts 
 
   for (const pool of pools) {
     for (const acc of pool.accounts) {
+      if (acc.status === "DISABLED" || acc.disabled === true) {
+        continue;
+      }
       const entry = byId.get(acc.id) ?? {
         hasAuthDead: false,
         hasError: false,
@@ -569,6 +577,7 @@ export function aggregatePools(
 
       const isTerminalAccStatus =
         acc.status === "AUTH_DEAD" ||
+        acc.status === "DISABLED" ||
         acc.status === "RATE_LIMITED" ||
         acc.status === "ERR";
 
@@ -639,6 +648,8 @@ export function aggregatePools(
           break;
         case "AUTH_DEAD":
           deadAccounts++;
+          break;
+        case "DISABLED":
           break;
         case "ERR":
         case "UNKNOWN":
@@ -1193,6 +1204,7 @@ export async function getQuotaSnapshot(
           cooldownSeconds: config.cooldownSeconds,
           now,
           fetchImpl,
+          ...(options?.stagger ? { stagger: options.stagger } : {}),
         }),
       ),
     );

@@ -1,9 +1,31 @@
 {
   "name": "quotavane",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Zero-dependency, read-only multi-provider AI quota companion CLI",
   "type": "module",
   "license": "MIT",
+  "author": "Hossam Mohamed Abdo (ixboss)",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ixboss/quotavane.git"
+  },
+  "homepage": "https://github.com/ixboss/quotavane#readme",
+  "bugs": {
+    "url": "https://github.com/ixboss/quotavane/issues"
+  },
+  "keywords": [
+    "ai",
+    "quota",
+    "cli",
+    "cliproxyapi",
+    "openrouter",
+    "deepseek",
+    "opencode",
+    "claude-code",
+    "monitoring",
+    "pwa",
+    "zero-dependency"
+  ],
   "engines": {
     "node": ">=22.0.0"
   },
@@ -42,6 +64,7 @@
   "files": [
     "dist",
     "LICENSE",
+    "README.md",
     "docs"
   ],
   "scripts": {

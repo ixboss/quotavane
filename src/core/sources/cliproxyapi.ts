@@ -12,6 +12,7 @@ import type {
   RoutingInfo,
   SourceError,
   SourceFetchResult,
+  StaggerOptions,
   WindowKind,
 } from "../types.js";
 
@@ -72,8 +73,54 @@ const ANTIGRAVITY_PROD_QUOTA_URL =
 const ANTIGRAVITY_DAILY_QUOTA_URL =
   "https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary";
 export const ANTIGRAVITY_USER_AGENT = "antigravity/hub/2.23.0 darwin/arm64";
+export const DEFAULT_ACCOUNT_FETCH_CONCURRENCY = 2;
+export const DEFAULT_BATCH_JITTER_MIN_MS = 250;
+export const DEFAULT_BATCH_JITTER_MAX_MS = 600;
 const TEN_MINUTES_MS = 10 * 60 * 1000;
 const ONE_HOUR_MS = 60 * 60 * 1000;
+
+function defaultSleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+export async function runStaggeredBatches<T, R>(
+  items: ReadonlyArray<T>,
+  worker: (item: T) => Promise<R>,
+  options?: StaggerOptions & { shouldStop?: (batch: PromiseSettledResult<R>[]) => boolean },
+): Promise<PromiseSettledResult<R>[]> {
+  if (items.length === 0) {
+    return [];
+  }
+  const concurrency = Math.max(
+    1,
+    Math.floor(options?.concurrency ?? DEFAULT_ACCOUNT_FETCH_CONCURRENCY),
+  );
+  const jitterMinMs = Math.max(0, options?.jitterMinMs ?? DEFAULT_BATCH_JITTER_MIN_MS);
+  const jitterMaxMs = Math.max(
+    jitterMinMs,
+    options?.jitterMaxMs ?? DEFAULT_BATCH_JITTER_MAX_MS,
+  );
+  const random = options?.random ?? Math.random;
+  const sleep = options?.sleep ?? defaultSleep;
+
+  const results: PromiseSettledResult<R>[] = [];
+  for (let i = 0; i < items.length; i += concurrency) {
+    if (i > 0 && jitterMaxMs > 0) {
+      const span = jitterMaxMs - jitterMinMs;
+      const delayMs = jitterMinMs + (span > 0 ? Math.floor(random() * (span + 1)) : 0);
+      if (delayMs > 0) {
+        await sleep(delayMs);
+      }
+    }
+    const slice = items.slice(i, i + concurrency);
+    const batch = await Promise.allSettled(slice.map((item) => worker(item)));
+    results.push(...batch);
+    if (options?.shouldStop?.(batch)) {
+      break;
+    }
+  }
+  return results;
+}
 
 const BUILTIN_APICALL_PROVIDERS = new Set([
   "antigravity",
@@ -206,6 +253,7 @@ interface RawAuthFile {
   authIndex: string | number;
   provider: string;
   rawLabel: string;
+  disabled: boolean;
   projectId: string | null;
   lastActiveAt: string | null;
   activeModel: string | null;
@@ -353,6 +401,9 @@ function applyRecentRequestsActivity(authFiles: RawAuthFile[], nowMs: number): v
   //    round-robin + session-affinity where multiple emails run concurrently).
   let hasConcurrentActive = false;
   for (const f of authFiles) {
+    if (f.disabled) {
+      continue;
+    }
     const rr = f.recentRequests;
     if (!rr) {
       continue;
@@ -389,7 +440,7 @@ function applyRecentRequestsActivity(authFiles: RawAuthFile[], nowMs: number): v
 
   let winner: RawAuthFile | null = null;
   for (const f of authFiles) {
-    if (!f.recentRequests) {
+    if (f.disabled || !f.recentRequests) {
       continue;
     }
     if (!winner || !winner.recentRequests) {
@@ -746,14 +797,23 @@ function extractAuthFiles(payload: unknown, nowMs: number): RawAuthFile[] | null
         ? labelRaw.trim()
         : String(authIndexRaw);
 
+    const disabled =
+      rec.disabled === true ||
+      rec.is_disabled === true ||
+      rec.isDisabled === true ||
+      rec.enabled === false;
+
     const projectId = extractProjectId(rec);
-    const activity = extractActivityFromRecord(rec, nowMs);
-    const cooldowns = extractCooldownsFromRecord(rec, nowMs);
+    const activity = disabled
+      ? { lastActiveAt: null, activeModel: null, isActiveHint: false, recentRequests: null }
+      : extractActivityFromRecord(rec, nowMs);
+    const cooldowns = disabled ? [] : extractCooldownsFromRecord(rec, nowMs);
 
     results.push({
       authIndex: authIndexRaw,
       provider,
       rawLabel,
+      disabled,
       projectId,
       cooldowns,
       ...activity,
@@ -1956,29 +2016,62 @@ export class CliProxyApiSource implements QuotaSource {
       // If capability probe fails transiently, still try primary endpoint with fallback
     }
 
-    // Step 3: Per-account quota fetch (isolated failures!)
+    // Step 3: Per-account quota fetch (disabled skip + anti-burst staggered batches!)
     const providerCounters = new Map<string, number>();
-    const indexedFiles = authFiles.map((file) => {
+    const disabledAccounts: InternalAccountQuota[] = [];
+    const activeFiles: Array<{
+      file: RawAuthFile;
+      providerIndex: number;
+      routeDirectlyToApiCall: boolean;
+    }> = [];
+
+    for (const file of authFiles) {
       const count = providerCounters.get(file.provider) ?? 0;
       providerCounters.set(file.provider, count + 1);
+      if (file.disabled) {
+        const accountId = `${this.id}:${file.provider}:${String(file.authIndex)}`;
+        const maskedLabel = maskLabel(file.rawLabel, file.provider, count);
+        disabledAccounts.push({
+          id: accountId,
+          sourceId: this.id,
+          sourceKind: this.kind,
+          provider: file.provider,
+          label: maskedLabel,
+          rawLabel: file.rawLabel,
+          status: "DISABLED",
+          disabled: true,
+          remainingPct: null,
+          effectiveRemainingPct: null,
+          resetAt: null,
+          buckets: [],
+        });
+        continue;
+      }
       const routeDirectlyToApiCall =
         useApiCallFallback ||
         (quotaFetchProviders !== null &&
           !quotaFetchProviders.has(file.provider) &&
           BUILTIN_APICALL_PROVIDERS.has(file.provider));
-      return { file, providerIndex: count, routeDirectlyToApiCall };
-    });
+      activeFiles.push({ file, providerIndex: count, routeDirectlyToApiCall });
+    }
 
     const [settled, routing] = await Promise.all([
-      Promise.allSettled(
-        indexedFiles.map(({ file, providerIndex, routeDirectlyToApiCall }) =>
+      runStaggeredBatches(
+        activeFiles,
+        ({ file, providerIndex, routeDirectlyToApiCall }) =>
           this.fetchAccountQuota(ctx, file, providerIndex, routeDirectlyToApiCall),
-        ),
+        {
+          ...ctx.stagger,
+          shouldStop: (batch) =>
+            batch.some(
+              (r) => r.status === "fulfilled" && r.value.haltInstanceError !== undefined,
+            ),
+        },
       ),
       routingPromise,
     ]);
 
-    const accounts: InternalAccountQuota[] = [];
+    const accounts: InternalAccountQuota[] = [...disabledAccounts];
     const errors: SourceError[] = [];
     let maxRetryMs: number | null = null;
 

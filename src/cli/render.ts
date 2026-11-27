@@ -124,6 +124,8 @@ function makeStyler(enabled: boolean): AnsiStyler {
         case "ERR":
         case "UNKNOWN":
           return red(text);
+        case "DISABLED":
+          return dim(text);
       }
     },
   };
@@ -222,6 +224,8 @@ function statusGlyph(status: AccountStatus, g: GlyphSet): string {
       return g.warn;
     case "AUTH_DEAD":
       return g.dead;
+    case "DISABLED":
+      return g.dot;
     case "ERR":
     case "UNKNOWN":
       return g.err;
@@ -244,6 +248,8 @@ function statusSeverity(status: AccountStatus): number {
       return 1;
     case "OK":
       return 0;
+    case "DISABLED":
+      return -1;
   }
 }
 
@@ -400,6 +406,9 @@ function formatAccountMetric(acc: AccountQuota): string {
   }
   if (acc.status === "AUTH_DEAD") {
     return "DEAD";
+  }
+  if (acc.status === "DISABLED" || acc.disabled === true) {
+    return "DISABLED";
   }
   if (acc.status === "RATE_LIMITED") {
     return "429";

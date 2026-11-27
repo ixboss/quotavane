@@ -69,19 +69,20 @@ button:disabled{opacity:.48;cursor:not-allowed}.pri{background:#1B1E28;border-co
 .f{height:100%;border-radius:99px;transition:width .35s cubic-bezier(.4,0,.2,1),background-color .25s ease}.f.hi{background:var(--g)}.f.mid{background:var(--a)}.f.lo{background:var(--r)}
 .au{max-width:420px;margin:28px auto 0}.au h2{margin:0 0 6px;font-size:16px}.au p{margin:0 0 12px;color:var(--mu);font-size:13px}
 .au input{width:100%;padding:11px 12px;border-radius:10px;border:1px solid var(--bd);background:var(--bg);color:var(--tx);font-size:14px;margin-bottom:10px}
-.er{color:#FCA5A5;font-size:12px;margin-top:8px;min-height:16px}.hd{display:none!important}
+.er{color:#FCA5A5;font-size:12px;margin-top:8px;min-height:16px}.ft{text-align:center;margin-top:14px;font-size:12px}.ft a{color:var(--mu);text-decoration:none}.hd{display:none!important}
 </style></head><body><div class="w">
-<header><div class="br"><h1>QuotaVane</h1><span id="hp" class="pl hd"></span></div><div class="ac"><button id="copy-btn" class="hd" type="button">Copy</button><button id="rb" class="pri hd" type="button">Refresh</button><button id="lb" class="hd" type="button">Lock</button></div></header>
+<header><div class="br"><h1>QuotaVane</h1><span id="hp" class="pl hd"></span></div><div class="ac"><button id="copy-btn" class="hd" type="button">Copy</button><button id="rb" class="pri hd" type="button">Refresh</button></div></header>
 <div id="bn" class="bn" role="alert"></div>
 <section id="macro" class="mc hd"><div id="av" class="kp"></div><div class="mt"><span id="up"></span><span id="route-pill" class="rp hd"></span><span id="ct"></span></div></section>
 <div id="fl" class="fl hd"><button type="button" class="fb on" data-f="all">All</button><button type="button" class="fb" data-f="live">Live</button><button type="button" class="fb" data-f="low">Low/Dead</button></div>
 <main id="cd" class="sk"></main>
-<section id="ab" class="card au hd"><h2>Read-Only Token</h2><p>Stored in sessionStorage for this tab only (never your management key).</p><form id="af"><input id="ti" type="password" autocomplete="off" placeholder="Read-only serve token" required><button class="pri" type="submit" style="width:100%">Unlock</button><div id="ae" class="er"></div></form></section>
+<footer id="ft" class="ft hd"><a id="lb" href="#">Lock / Sign Out</a></footer>
+<section id="ab" class="card au hd"><h2>Read-Only Token</h2><p>Saved on this device in localStorage (read-only token only — never your management key).</p><form id="af"><input id="ti" type="password" autocomplete="off" placeholder="Read-only serve token" required><button class="pri" type="submit" style="width:100%">Unlock</button><div id="ae" class="er"></div></form></section>
 </div><script>(()=>{"use strict";
 const K="qvane_ro_token",$=i=>document.getElementById(i),T=s=>document.createTextNode(s),E=(t,c,x)=>{const e=document.createElement(t);if(c)e.className=c;if(x!=null)e.textContent=x;return e;};
-const cd=$("cd"),ab=$("ab"),af=$("af"),ti=$("ti"),ae=$("ae"),bn=$("bn"),mc=$("macro"),av=$("av"),rp=$("route-pill"),hp=$("hp"),up=$("up"),ct=$("ct"),fl=$("fl"),cb=$("copy-btn"),rb=$("rb"),lb=$("lb"),UI=[cb,rb,lb,hp,mc,fl];
+const cd=$("cd"),ab=$("ab"),af=$("af"),ti=$("ti"),ae=$("ae"),bn=$("bn"),mc=$("macro"),av=$("av"),rp=$("route-pill"),hp=$("hp"),up=$("up"),ct=$("ct"),fl=$("fl"),cb=$("copy-btn"),rb=$("rb"),lb=$("lb"),ft=$("ft"),UI=[cb,rb,ft,hp,mc,fl];
 let cu=0,tm=0,by=0,cf="all",ls=0,lc=[];
-const gT=()=>{try{return sessionStorage.getItem(K)||"";}catch(_){return "";}},sT=v=>{try{v?sessionStorage.setItem(K,v):sessionStorage.removeItem(K);}catch(_){}};
+const gT=()=>{try{return localStorage.getItem(K)||"";}catch(_){return "";}},sT=v=>{try{v?localStorage.setItem(K,v):localStorage.removeItem(K);}catch(_){}};
 const tr=p=>p==null?"lo":p>=70?"hi":p>=30?"mid":"lo",sv=s=>({AUTH_DEAD:6,ERR:5,RATE_LIMITED:4,EXHAUSTED:3,WARN:2,UNKNOWN:1,OK:0}[s]||0),gk=g=>({gemini:0,claude:1,codex:2}[g]||3);
 const sr=a=>a.st==="AUTH_DEAD"?0:a.st==="ERR"||a.st==="UNKNOWN"?1:a.lv?2:3,bt=s=>s==="AUTH_DEAD"?"DEAD":s==="WARN"||s==="EXHAUSTED"?"LOW":s==="RATE_LIMITED"?"429":s;
 const kn=(g,l)=>g==="gemini"||/^gemini/i.test(l)?"Gemini Pool":/claude.*gpt/i.test(l)||g==="claude"?"Claude & GPT Pool":l;
@@ -146,7 +147,7 @@ async function cp(){const x=ls?.shortText;if(!x)return;let ok=0;try{await naviga
 async function api(p,m){const t=gT();if(!t)return sa("");by=1;tc();try{const r=await fetch(p,{method:m,headers:{Authorization:"Bearer "+t},cache:"no-store"});if(r.status===401){sT("");return sa("Invalid or expired token.");}if(r.status===429){const ra=+r.headers.get("Retry-After")||60;bn.textContent="Rate limited. Wait "+ra+"s.";bn.classList.add("on");return sc(ra);}if(!r.ok){bn.textContent="Server error ("+r.status+").";bn.classList.add("on");return;}const s=await r.json();rd(s);const rem=+r.headers.get("X-Qvane-Cooldown-Remaining");sc(rem>0?rem:Math.max(0,(+r.headers.get("X-Qvane-Cooldown-Seconds")||90)-Math.floor((Date.now()-Date.parse(s.fetchedAt))/1e3)));}catch(_){bn.textContent="Unable to reach QuotaVane server.";bn.classList.add("on");}finally{by=0;tc();}}
 fl.addEventListener("click",e=>{const b=e.target.closest("button[data-f]");if(!b)return;cf=b.dataset.f;fl.querySelectorAll("button").forEach(x=>x.classList.toggle("on",x===b));rc();});
 af.addEventListener("submit",e=>{e.preventDefault();const v=ti.value.trim();if(v){sT(v);api("/api/summary.json","GET");}});
-cb.addEventListener("click",cp);rb.addEventListener("click",()=>api("/api/refresh","POST"));lb.addEventListener("click",()=>{sT("");sc(0);sa("Session locked.");});
+cb.addEventListener("click",cp);rb.addEventListener("click",()=>api("/api/refresh","POST"));lb.addEventListener("click",e=>{e.preventDefault();sT("");sc(0);sa("Signed out.");});
 if(location.hash){const t=new URLSearchParams(location.hash.slice(1)).get("token");if(t){sT(t.trim());try{history.replaceState(null,"",location.pathname+location.search);}catch(_){}}}
 gT()?api("/api/summary.json","GET"):sa("");
 })();</script></body></html>`;

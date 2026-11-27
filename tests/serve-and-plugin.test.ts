@@ -311,7 +311,10 @@ describe("qvane serve (Read-Only Mobile Mini-PWA & Shortcut Server)", () => {
         `Expected HTML payload < 15 KB gzipped, got ${gzipBytes} bytes`,
       );
       assert.ok(html.includes("#0A0A0C"), "Expected OLED dark #0A0A0C palette");
-      assert.ok(html.includes("sessionStorage"), "Expected sessionStorage token handling");
+      assert.ok(html.includes("localStorage"), "Expected localStorage token persistence");
+      assert.ok(html.includes("qvane_ro_token"), "Expected qvane_ro_token storage key");
+      assert.ok(!html.includes("sessionStorage"), "Expected localStorage instead of sessionStorage");
+      assert.ok(html.includes("Lock / Sign Out"), "Expected Lock / Sign Out link");
       assert.ok(html.includes("history.replaceState"), "Expected URL hash stripping");
       assert.ok(!/serviceWorker|navigator\.serviceWorker|sw\.js/i.test(html));
       assert.ok(!/https?:\/\/(cdn|fonts|unpkg|jsdelivr)/i.test(html));

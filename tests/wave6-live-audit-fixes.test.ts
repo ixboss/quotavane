@@ -405,7 +405,8 @@ describe("Wave 6 live-audit fixes (PRD v1.3)", () => {
       assert.match(card1, /⏳ Cooldown: gemini-4-neon \(18m\)/);
 
       const card2 = renderDefault(snap2, { columns: 88, nowMs: currentNowMs });
-      assert.match(card2, /▼-4%/);
+      // Wave 7: burn delta stays in --json only (no confusing ▼-X% suffix in CLI cards)
+      assert.equal(card2.includes("▼-4%"), false);
     } finally {
       await closeServer(server);
       fs.rmSync(tmp, { recursive: true, force: true });
@@ -543,7 +544,7 @@ describe("Wave 6 live-audit fixes (PRD v1.3)", () => {
         }
         assert.match(out, /ho\*\*\*1@gmail\.com/);
         assert.match(out, /ho\*\*\*2@gmail\.com/);
-        assert.match(out, /Gemini\s+7d:86% 5d16h · 5h:100%/);
+        assert.match(out, /Gemini [█░]{5} 7d:86% 5d16h · 5h:100%/);
       }
 
       // OpenCode /quota compact renders <= 42 chars/line cleanly

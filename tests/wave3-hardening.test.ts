@@ -584,12 +584,12 @@ describe("Wave 3 (PRD v1.2 Hardening)", () => {
       assert.ok(line.length <= 38, `Narrow line exceeded 38 cols (${line.length}): "${line}"`);
     }
     assert.match(narrow, /Active: gemini-2\.5-pro/);
-    assert.match(narrow, /Gemini\s+7d:84%.*5h:78%/);
+    assert.match(narrow, /Gemini [█░]{5} 7d:84%.*5h:78%/);
 
     // Narrow --ascii fallback (strictly 0x20-0x7E)
     const narrowAscii = renderDefault(snap, { columns: 38, ascii: true, nowMs });
     assert.match(narrowAscii, /^[\x20-\x7E\n]*$/);
-    assert.match(narrowAscii, /Gemini\s+7d:84%.*5h:78%/);
+    assert.match(narrowAscii, /Gemini [#-]{5} 7d:84%.*5h:78%/);
 
     // --all per-account 7d/5h split + draining marker
     const allWide = renderAll(snap, { columns: 100, nowMs });

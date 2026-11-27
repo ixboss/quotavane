@@ -1,6 +1,6 @@
 export const CONFIG_VERSION = 1 as const;
 export const SCHEMA_VERSION = 1 as const;
-export const APP_VERSION = "0.1.0" as const;
+export const APP_VERSION = "1.0.0" as const;
 
 export const DEFAULT_COOLDOWN_SECONDS = 90;
 export const MIN_COOLDOWN_SECONDS = 60;

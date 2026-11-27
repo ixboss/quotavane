@@ -1,6 +1,6 @@
 {
   "name": "quotavane",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "description": "Zero-dependency, read-only multi-provider AI quota companion CLI",
   "type": "module",
   "license": "MIT",

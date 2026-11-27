@@ -60,22 +60,72 @@ qvane doctor
 qvane
 ```
 
+### Turnkey 1-Command Installers
+
+Install the native **OpenCode 2** `/quota` TUI plugin shim (`~/.config/opencode/plugins/quotavane.js`):
+
+```bash
+qvane install opencode
+```
+
+Generate a hardened user **systemd** service (`~/.config/systemd/user/quotavane-serve.service`) bound to loopback or your Tailscale IP (refuses `0.0.0.0` without `--allow-lan`, reads secrets strictly from `0600` config/env, and never mutates systemd unless `--enable` is passed):
+
+```bash
+qvane install systemd --host 100.64.0.10 --port 29390
+systemctl --user daemon-reload && systemctl --user enable --now quotavane-serve.service
+```
+
+---
+
+## Example CLI Output
+
+Desktop (`qvane`, ANSI colored on TTY, respects `NO_COLOR` / `--no-color`):
+
+```text
+QuotaVane ▲ 6/6 OK · 1 LOW · live · Routing: round-robin (sticky 1h)
+Pool Avg: Gemini 88% · Claude & GPT 72%
+
+▶ ho***1@gmail.com  LIVE (12 req/10m)  ● OK
+  Gemini Models  7d █████████░  86% (5d16h) │ 5h ██████████ 100%
+  Claude & GPT   7d █████░░░░░  50% (5d17h) │ 5h ██████████ 100%
+  ⏳ Cooldown: gemini-4-neon (18m)
+
+  ho***2@gmail.com  ▲ EXHAUSTED
+  Gemini Models  7d ██████████ 100% (5d16h) │ 5h ██████████ 100%
+  Claude & GPT   7d ░░░░░░░░░░   0% (2d4h)  │ 5h ██████████ 100%
+```
+
+Mobile / Termius 40-col (`qvane --compact`, strictly `<=42` visible chars/line with 5-block mini-bars):
+
+```text
+QuotaVane ▲ 6/6 OK · 1 LOW · live
+Route: round-robin · sticky 1h
+Avg: Gemini 88% · Claude & GPT 72%
+▶ ho***1@gmail.com LIVE(12) ●
+  Gemini ████░ 7d:86% 5d16h · 5h:100%
+  Claude ███░░ 7d:50% 5d17h · 5h:100%
+```
+
 ---
 
 ## CLI Cheat Sheet
 
 ```bash
-qvane                  # Adaptive pool summary (cache-aware, >=60s cooldown)
-qvane --all            # Per-account breakdown grouped by provider & model group
-qvane --refresh        # Bypass local cooldown (never bypasses server Retry-After / 429 backoff)
-qvane --reveal         # Unmask account emails/labels for this run only
-qvane --json           # Machine-readable schemaVersion: 1 JSON (includes shortText)
-qvane --oneline        # Compact single-line output for tmux / Waybar / Starship
-qvane --statusline     # Strictly non-blocking (<30ms) cache-first line for Claude Code
-qvane --health         # Scriptable exit codes: 0=ok, 1=warn (<15% or 429), 2=dead/error
-qvane --ascii          # Pure 0x20-0x7E ASCII output (no Unicode symbols)
-qvane doctor           # Node version, 0600 permissions, lockfile & source reachability checks
-qvane serve            # Start read-only Mini-PWA & iPhone Shortcut HTTP server (127.0.0.1:29390)
+qvane                      # Adaptive pool summary (cache-aware, >=60s cooldown)
+qvane --all                # Detailed per-account cards (with 1h request counts)
+qvane --compact            # Narrow <=42-col cards with 5-block mini-bars for Termius
+qvane --refresh            # Bypass local cooldown (never bypasses server Retry-After / 429 backoff)
+qvane --reveal             # Unmask account emails/labels for this run only
+qvane --json               # Machine-readable schemaVersion: 1 JSON (includes shortText & burn deltas)
+qvane --oneline            # Compact single-line output for tmux / Waybar / Starship
+qvane --statusline         # Strictly non-blocking (<30ms) cache-first line for Claude Code
+qvane --health             # Scriptable exit codes: 0=ok, 1=warn (<15% or 429), 2=dead/error
+qvane --ascii              # Pure 0x20-0x7E ASCII output (no Unicode symbols)
+qvane --no-color           # Disable ANSI colors (also respects NO_COLOR env var)
+qvane doctor               # Node version, 0600 permissions, lockfile & source reachability checks
+qvane serve                # Start read-only Mini-PWA & iPhone Shortcut HTTP server (127.0.0.1:29390)
+qvane install opencode     # Write/update ~/.config/opencode/plugins/quotavane.js shim
+qvane install systemd      # Generate hardened ~/.config/systemd/user/quotavane-serve.service
 ```
 
 ### Integrations (1-Minute Copy-Paste Guides)

@@ -27,12 +27,14 @@ import {
 } from "../core/types.js";
 import { startServeServer } from "../serve/server.js";
 import { runDoctor } from "./doctor.js";
+import { installOpenCodePlugin, installSystemdService } from "./install.js";
 import {
   renderAll,
   renderDefault,
   renderJson,
   renderOneline,
   renderStatusline,
+  shouldUseColor,
 } from "./render.js";
 
 export interface CliIo {
@@ -40,9 +42,14 @@ export interface CliIo {
   stderr: (line: string) => void;
   env?: NodeJS.ProcessEnv;
   columns?: number;
+  isTTY?: boolean;
   now?: () => number;
   fetchImpl?: typeof fetch;
   prompt?: (question: string, hidden?: boolean) => Promise<string>;
+  runCommand?: (
+    cmd: string,
+    args: string[],
+  ) => { status: number | null; stderr?: string };
 }
 
 const SECRET_FLAG_PREFIXES = [
@@ -67,7 +74,8 @@ function isSecretFlag(arg: string): boolean {
 }
 
 interface ParsedArgs {
-  command: "default" | "init" | "doctor" | "serve" | "help" | "version";
+  command: "default" | "init" | "doctor" | "serve" | "install" | "help" | "version";
+  installTarget?: "opencode" | "systemd";
   all: boolean;
   compact: boolean;
   refresh: boolean;
@@ -77,10 +85,12 @@ interface ParsedArgs {
   statusline: boolean;
   health: boolean;
   ascii: boolean;
+  noColor: boolean;
   host: string;
   port: number;
   allowLan: boolean;
   allowReveal: boolean;
+  enable: boolean;
   error?: string;
 }
 
@@ -96,10 +106,12 @@ export function parseArgs(argv: string[]): ParsedArgs {
     statusline: false,
     health: false,
     ascii: false,
+    noColor: false,
     host: DEFAULT_SERVE_HOST,
     port: DEFAULT_SERVE_PORT,
     allowLan: false,
     allowReveal: false,
+    enable: false,
   };
 
   for (let i = 0; i < argv.length; i++) {
@@ -145,6 +157,18 @@ export function parseArgs(argv: string[]): ParsedArgs {
       case "serve":
         result.command = "serve";
         break;
+      case "install": {
+        result.command = "install";
+        const target = argv[++i];
+        if (target === "opencode" || target === "systemd") {
+          result.installTarget = target;
+        } else {
+          result.error =
+            "Usage: qvane install <opencode|systemd> [--host <ip>] [--port <num>] [--allow-lan] [--enable]";
+          return result;
+        }
+        break;
+      }
       case "--help":
       case "-h":
         result.command = "help";
@@ -180,11 +204,17 @@ export function parseArgs(argv: string[]): ParsedArgs {
       case "--ascii":
         result.ascii = true;
         break;
+      case "--no-color":
+        result.noColor = true;
+        break;
       case "--allow-lan":
         result.allowLan = true;
         break;
       case "--allow-reveal":
         result.allowReveal = true;
+        break;
+      case "--enable":
+        result.enable = true;
         break;
       default:
         result.error = `Unknown argument: ${arg}. Run 'qvane --help' for usage.`;
@@ -204,25 +234,29 @@ function getHelpText(): string {
     "  qvane init                Interactive setup wizard (writes 0600 config.json)",
     "  qvane doctor              Run Node, permission, lockfile & source diagnostics",
     "  qvane serve [options]     Start read-only Mini-PWA & Shortcut HTTP server",
+    "  qvane install opencode    Install OpenCode 2 /quota plugin shim",
+    "  qvane install systemd     Generate hardened user systemd unit for qvane serve",
     "",
     "Options:",
-    "  --all                     Detailed per-account cards (with 1h counts & delta window)",
-    "  --compact                 Narrow <=42-col cards for mobile/Termius",
+    "  --all                     Detailed per-account cards (with 1h counts)",
+    "  --compact                 Narrow <=42-col cards with 5-block mini-bars for Termius",
     "  --refresh                 Bypass local cooldown (never bypasses server Retry-After)",
     "  --reveal                  Unmask account emails/labels for this run only",
-    "  --json                    Output schemaVersion: 1 JSON",
+    "  --json                    Output schemaVersion: 1 JSON (includes burn deltas)",
     "  --oneline                 Single-line summary for tmux / Waybar / Starship",
     "  --statusline              Non-blocking cache-first (<30ms) line for Claude Code",
     "  --health                  Exit 0 (ok), 1 (warn <15% or 429), 2 (dead/unreachable)",
     "  --ascii                   Pure ASCII output fallback",
+    "  --no-color                Disable ANSI colors (also respects NO_COLOR env var)",
     "  -h, --help                Show help",
     "  -v, --version             Show version",
     "",
-    "Serve Options:",
+    "Serve / Systemd Options:",
     `  --host <addr>             Bind address (default: ${DEFAULT_SERVE_HOST})`,
     `  --port <num>              Listen port (default: ${DEFAULT_SERVE_PORT})`,
     "  --allow-lan               Allow binding to non-loopback host (e.g. 0.0.0.0)",
     "  --allow-reveal            Allow ?reveal=1 on /api/summary.json",
+    "  --enable                  (install systemd) Also run systemctl --user enable --now",
     "",
     "Environment Variables (secrets are NEVER accepted as CLI flags):",
     "  QVANE_CPA_URL             CLIProxyAPI base URL (default: http://127.0.0.1:8317)",
@@ -447,9 +481,11 @@ export async function runCli(
     stderr: customIo?.stderr ?? ((line) => process.stderr.write(`${line}\n`)),
     env: customIo?.env,
     columns: customIo?.columns,
+    isTTY: customIo?.isTTY,
     now: customIo?.now,
     fetchImpl: customIo?.fetchImpl,
     prompt: customIo?.prompt,
+    runCommand: customIo?.runCommand,
   };
 
   const parsed = parseArgs(argv);
@@ -480,6 +516,20 @@ export async function runCli(
     return runServe(io, parsed);
   }
 
+  if (parsed.command === "install") {
+    if (parsed.installTarget === "opencode") {
+      return installOpenCodePlugin({ io }).exitCode;
+    }
+    return installSystemdService({
+      io,
+      host: parsed.host,
+      port: parsed.port,
+      allowLan: parsed.allowLan,
+      allowReveal: parsed.allowReveal,
+      enable: parsed.enable,
+    }).exitCode;
+  }
+
   const now = io.now ?? Date.now;
 
   // Strictly non-blocking cache-first path for --statusline (never awaits network)
@@ -507,10 +557,21 @@ export async function runCli(
     fetchImpl: io.fetchImpl,
   });
 
+  const useColor = shouldUseColor({
+    ascii: parsed.ascii,
+    noColor: parsed.noColor,
+    env: io.env,
+    isTTY: io.isTTY,
+  });
+
   const renderOpts = {
     ascii: parsed.ascii,
     columns: io.columns,
     compact: parsed.compact,
+    color: useColor,
+    noColor: parsed.noColor,
+    env: io.env,
+    isTTY: io.isTTY,
     nowMs: now(),
     stale: snapshot.stale,
   };

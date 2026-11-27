@@ -26,6 +26,7 @@ import {
   LOCAL_TIMEOUT_MS,
   SCHEMA_VERSION,
   type AccountQuota,
+  type AccountStatus,
   type ActiveUsage,
   type HealthLevel,
   type InternalAccountQuota,
@@ -80,6 +81,143 @@ export function buildSourcesFromConfig(config: QvaneConfig): QuotaSource[] {
   }
 
   return sources;
+}
+
+export interface AccountHealthCounts {
+  total: number;
+  reachable: number;
+  low: number;
+  dead: number;
+  authDead: number;
+  error: number;
+}
+
+export function accountSortTier(acc: {
+  status: AccountStatus;
+  isActiveDraining?: boolean;
+}): number {
+  if (acc.status === "AUTH_DEAD") {
+    return 0;
+  }
+  if (acc.status === "ERR" || acc.status === "UNKNOWN") {
+    return 1;
+  }
+  if (acc.isActiveDraining === true) {
+    return 2;
+  }
+  return 3;
+}
+
+export function compareAccountPriority(
+  a: {
+    status: AccountStatus;
+    isActiveDraining?: boolean;
+    recentRequests10m?: number;
+  },
+  b: {
+    status: AccountStatus;
+    isActiveDraining?: boolean;
+    recentRequests10m?: number;
+  },
+): number {
+  const tierDiff = accountSortTier(a) - accountSortTier(b);
+  if (tierDiff !== 0) {
+    return tierDiff;
+  }
+  if (a.isActiveDraining === true && b.isActiveDraining === true) {
+    const reqDiff = (b.recentRequests10m ?? 0) - (a.recentRequests10m ?? 0);
+    if (reqDiff !== 0) {
+      return reqDiff;
+    }
+  }
+  return 0;
+}
+
+export function summarizeAccountHealth(pools: QuotaPool[]): AccountHealthCounts {
+  const byId = new Map<
+    string,
+    { hasAuthDead: boolean; hasError: boolean; hasLow: boolean }
+  >();
+
+  for (const pool of pools) {
+    for (const acc of pool.accounts) {
+      const entry = byId.get(acc.id) ?? {
+        hasAuthDead: false,
+        hasError: false,
+        hasLow: false,
+      };
+      if (acc.status === "AUTH_DEAD") {
+        entry.hasAuthDead = true;
+      } else if (acc.status === "ERR" || acc.status === "UNKNOWN") {
+        entry.hasError = true;
+      } else if (
+        acc.status === "WARN" ||
+        acc.status === "EXHAUSTED" ||
+        acc.status === "RATE_LIMITED"
+      ) {
+        entry.hasLow = true;
+      }
+      byId.set(acc.id, entry);
+    }
+  }
+
+  let reachable = 0;
+  let low = 0;
+  let dead = 0;
+  let authDead = 0;
+  let error = 0;
+
+  for (const state of byId.values()) {
+    if (state.hasAuthDead) {
+      authDead++;
+      dead++;
+    } else if (state.hasError) {
+      error++;
+      dead++;
+    } else {
+      reachable++;
+      if (state.hasLow) {
+        low++;
+      }
+    }
+  }
+
+  return {
+    total: byId.size,
+    reachable,
+    low,
+    dead,
+    authDead,
+    error,
+  };
+}
+
+export function formatLogicalHealthSummary(
+  counts: AccountHealthCounts,
+  fallbackHealth: HealthLevel,
+  separator = " · ",
+): string {
+  if (counts.total === 0) {
+    switch (fallbackHealth) {
+      case "ok":
+        return "OK";
+      case "warn":
+        return "WARN";
+      case "dead":
+        return "DEAD";
+      case "error":
+        return "ERR";
+    }
+  }
+
+  const parts: string[] = [`${counts.reachable}/${counts.total} OK`];
+  if (counts.dead > 0) {
+    parts.push(`${counts.dead} DEAD`);
+  }
+  if (counts.low > 0) {
+    parts.push(`${counts.low} LOW`);
+  }
+  return parts.join(separator);
 }
 
 export function getHealthExitCode(health: HealthLevel): 0 | 1 | 2 {
@@ -480,6 +618,7 @@ export function aggregatePools(
   // 3. Aggregate metrics per (provider, modelGroup) pool
   const pools: QuotaPool[] = [];
   for (const entry of poolEntries.values()) {
+    entry.accounts.sort(compareAccountPriority);
     const group = entry.accounts;
     const sourceKinds = [...new Set(group.map((a) => a.sourceKind))] as SourceKind[];
     const totalAccounts = group.length;
@@ -671,26 +810,8 @@ export function buildShortText(
   nowMs: number,
 ): string {
   const lines: string[] = [];
-  const deadIds = new Set<string>();
-  for (const p of pools) {
-    for (const acc of p.accounts) {
-      if (acc.status === "AUTH_DEAD") {
-        deadIds.add(acc.id);
-      }
-    }
-  }
-  const totalDead =
-    deadIds.size > 0
-      ? deadIds.size
-      : pools.reduce((acc, p) => acc + p.deadAccounts, 0);
-  const headerTag =
-    health === "ok"
-      ? "OK"
-      : health === "warn"
-        ? "WARN"
-        : totalDead > 0
-          ? `${totalDead} DEAD`
-          : health.toUpperCase();
+  const counts = summarizeAccountHealth(pools);
+  const headerTag = formatLogicalHealthSummary(counts, health, " · ");
   lines.push(`QuotaVane: ${headerTag}`);
 
   if (pools.length === 0 && errors.length > 0) {

@@ -3,18 +3,12 @@ import * as fs from "node:fs";
 import * as readline from "node:readline";
 import { Writable } from "node:stream";
 import { fileURLToPath } from "node:url";
-import { inspectLockFile } from "../core/cache.js";
 import {
   checkConfigPermissions,
-  collectSecrets,
-  createDefaultConfig,
-  createSecretRedactor,
   getAppPaths,
-  loadConfig,
   writeConfigFile,
 } from "../core/config.js";
 import {
-  buildSourcesFromConfig,
   getHealthExitCode,
   getQuotaSnapshot,
   getStatuslineSnapshot,
@@ -29,11 +23,10 @@ import {
   DEFAULT_SERVE_HOST,
   DEFAULT_SERVE_PORT,
   DEFAULT_WARN_THRESHOLD_PCT,
-  EXTERNAL_TIMEOUT_MS,
-  LOCAL_TIMEOUT_MS,
   type QvaneConfig,
 } from "../core/types.js";
 import { startServeServer } from "../serve/server.js";
+import { runDoctor } from "./doctor.js";
 import {
   renderAll,
   renderDefault,
@@ -400,137 +393,6 @@ async function runInit(io: CliIo): Promise<number> {
   io.stdout("   qvane --json | node -e \"const d=JSON.parse(require('fs').readFileSync(0,'utf8'));console.log(d.shortText)\"");
 
   return 0;
-}
-
-async function runDoctor(io: CliIo, ascii: boolean): Promise<number> {
-  const env = io.env ?? process.env;
-  const now = io.now ?? Date.now;
-  const fetchImpl = io.fetchImpl ?? globalThis.fetch;
-  const paths = getAppPaths(env);
-
-  const okMark = ascii ? "[OK]" : "●";
-  const warnMark = ascii ? "[!]" : "▲";
-  const errMark = ascii ? "[X]" : "✖";
-
-  let hasWarn = false;
-  let hasError = false;
-
-  io.stdout(`QuotaVane Doctor v${APP_VERSION}`);
-
-  // 1. Node version check
-  const major = Number(process.versions.node.split(".")[0]);
-  if (Number.isFinite(major) && major >= 22) {
-    io.stdout(`${okMark} Node.js ${process.version} (>= 22.0.0)`);
-  } else {
-    hasError = true;
-    io.stdout(`${errMark} Node.js ${process.version} (requires >= 22.0.0)`);
-  }
-
-  // 2. Config file & 0600 permissions check
-  const perm = checkConfigPermissions(paths.configFile);
-  if (!perm.exists) {
-    hasWarn = true;
-    io.stdout(
-      `${warnMark} Config: not found at ${paths.configFile} (using defaults/env; run 'qvane init')`,
-    );
-  } else if (perm.ok) {
-    io.stdout(`${okMark} Config: ${paths.configFile} (${perm.message})`);
-  } else {
-    hasError = true;
-    io.stdout(`${errMark} Config: ${perm.message}`);
-  }
-
-  // 3. Lockfile health check
-  const lockInfo = inspectLockFile(paths.lockFile, now());
-  if (!lockInfo.exists) {
-    io.stdout(`${okMark} Lockfile: clean (no active lock)`);
-  } else if (lockInfo.stale) {
-    hasWarn = true;
-    io.stdout(
-      `${warnMark} Lockfile: stale lock detected (${Math.round((lockInfo.ageMs ?? 0) / 1000)}s old, pid=${lockInfo.pid ?? "?"}); auto-reclaims on next run`,
-    );
-  } else {
-    io.stdout(
-      `${okMark} Lockfile: active lock held by pid=${lockInfo.pid ?? "?"} (${Math.round((lockInfo.ageMs ?? 0) / 1000)}s old)`,
-    );
-  }
-
-  // 4. Load config & probe all configured sources
-  let config: QvaneConfig;
-  try {
-    config = loadConfig({ configFile: paths.configFile, env });
-  } catch (err) {
-    hasError = true;
-    const msg = err instanceof Error ? err.message : String(err);
-    io.stdout(`${errMark} Config parse error: ${msg}`);
-    config = createDefaultConfig();
-  }
-
-  const redact = createSecretRedactor(collectSecrets(config, env));
-  const sources = buildSourcesFromConfig(config);
-
-  if (sources.length === 0) {
-    hasWarn = true;
-    io.stdout(`${warnMark} Sources: none enabled (configure CLIProxyAPI, OpenRouter, or DeepSeek)`);
-  } else {
-    const settled = await Promise.allSettled(
-      sources.map((src) =>
-        src.fetchQuota({
-          redact,
-          timeoutMs: src.isLocal ? LOCAL_TIMEOUT_MS : EXTERNAL_TIMEOUT_MS,
-          warnThresholdPct: config.warnThresholdPct,
-          now,
-          fetchImpl,
-        }),
-      ),
-    );
-
-    for (let i = 0; i < settled.length; i++) {
-      const src = sources[i]!;
-      const outcome = settled[i]!;
-      if (outcome.status === "rejected") {
-        hasError = true;
-        const detail = redact(
-          outcome.reason instanceof Error
-            ? outcome.reason.message
-            : String(outcome.reason),
-        );
-        io.stdout(`${errMark} Source ${src.id} (${src.kind}): ${detail}`);
-        continue;
-      }
-
-      const res = outcome.value;
-      const deadCount = res.accounts.filter((a) => a.status === "AUTH_DEAD").length;
-      if (res.errors.length > 0) {
-        const firstErr = res.errors[0]!;
-        if (firstErr.code === "RATE_LIMITED") {
-          hasWarn = true;
-          io.stdout(
-            `${warnMark} Source ${src.id} (${src.kind}): ${firstErr.code} — ${firstErr.message}`,
-          );
-        } else {
-          hasError = true;
-          io.stdout(
-            `${errMark} Source ${src.id} (${src.kind}): ${firstErr.code} — ${firstErr.message}`,
-          );
-        }
-        if (firstErr.hint) {
-          io.stdout(`    hint: ${firstErr.hint}`);
-        }
-      } else if (deadCount > 0) {
-        hasError = true;
-        io.stdout(
-          `${errMark} Source ${src.id} (${src.kind}): reachable, ${res.accounts.length - deadCount}/${res.accounts.length} healthy, ${deadCount} AUTH_DEAD`,
-        );
-      } else {
-        io.stdout(
-          `${okMark} Source ${src.id} (${src.kind}): reachable, ${res.accounts.length} account(s) OK`,
-        );
-      }
-    }
-  }
-
-  return hasError ? 2 : hasWarn ? 1 : 0;
 }
 
 async function runServe(io: CliIo, parsed: ParsedArgs): Promise<number> {

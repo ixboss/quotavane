@@ -282,7 +282,7 @@ describe("Provider Adapters (CLIProxyAPI, OpenRouter, DeepSeek)", () => {
         QVANE_CPA_URL: baseUrl,
       };
 
-      // Management 401 halts instance -> exit 2
+      // Management 401 halts instance -> exit 2 (and latches rejected key hash)
       const codeMgmt401 = await runCli(["--health", "--refresh"], {
         env,
         stdout: () => {},
@@ -290,10 +290,14 @@ describe("Provider Adapters (CLIProxyAPI, OpenRouter, DeepSeek)", () => {
       });
       assert.equal(codeMgmt401, 2);
 
-      // Low quota (<15%) -> exit 1
+      // Update key after 401 to clear the 1-strike latch; low quota (<15%) -> exit 1
       mode = "warnLow";
+      const envFixedKey: NodeJS.ProcessEnv = {
+        ...env,
+        QVANE_CPA_KEY: "fixed-management-key-wave3",
+      };
       const codeWarn = await runCli(["--health", "--refresh"], {
-        env,
+        env: envFixedKey,
         stdout: () => {},
         stderr: () => {},
       });
@@ -302,7 +306,7 @@ describe("Provider Adapters (CLIProxyAPI, OpenRouter, DeepSeek)", () => {
       // Healthy quota -> exit 0
       mode = "healthy";
       const codeOk = await runCli(["--health", "--refresh"], {
-        env,
+        env: envFixedKey,
         stdout: () => {},
         stderr: () => {},
       });

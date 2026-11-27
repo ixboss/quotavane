@@ -1,6 +1,7 @@
 import { renderAll, renderDefault } from "../cli/render.js";
 import { getQuotaSnapshot, type EngineOptions } from "../core/engine.js";
-import type { HealthLevel, QuotaSnapshot } from "../core/types.js";
+import { inferModelGroup } from "../core/sources/cliproxyapi.js";
+import type { ActiveUsage, HealthLevel, QuotaSnapshot } from "../core/types.js";
 
 export type OpenCodeToastVariant = "info" | "success" | "warning" | "error";
 
@@ -209,6 +210,84 @@ async function emitEphemeralOutput(
   }
 }
 
+function extractSessionModel(ctx: OpenCodePluginContext): {
+  model: string;
+  provider?: string;
+} | null {
+  // Strictly read-only property inspection; NEVER call session.prompt or session.hook.
+  const readModelField = (
+    container: Record<string, unknown> | undefined,
+  ): { model: string; provider?: string } | null => {
+    if (!container || typeof container !== "object") {
+      return null;
+    }
+    const candidates = [
+      container.activeModel,
+      container.currentModel,
+      container.model,
+    ];
+    for (const candidate of candidates) {
+      if (typeof candidate === "string" && candidate.trim() !== "") {
+        return { model: candidate.trim() };
+      }
+      if (
+        candidate &&
+        typeof candidate === "object" &&
+        !Array.isArray(candidate)
+      ) {
+        const rec = candidate as Record<string, unknown>;
+        const id = rec.modelID ?? rec.modelId ?? rec.id ?? rec.name;
+        const provider = rec.providerID ?? rec.providerId ?? rec.provider;
+        if (typeof id === "string" && id.trim() !== "") {
+          return {
+            model: id.trim(),
+            ...(typeof provider === "string" && provider.trim() !== ""
+              ? { provider: provider.trim().toLowerCase() }
+              : {}),
+          };
+        }
+      }
+    }
+    return null;
+  };
+
+  return readModelField(ctx.session) ?? readModelField(ctx.options);
+}
+
+function enrichSnapshotWithSessionActive(
+  snapshot: QuotaSnapshot,
+  ctx: OpenCodePluginContext,
+): QuotaSnapshot {
+  const sessionModel = extractSessionModel(ctx);
+  if (!sessionModel) {
+    return snapshot;
+  }
+
+  const inferred = inferModelGroup(
+    sessionModel.model,
+    sessionModel.provider ?? snapshot.activeUsage?.provider ?? "unknown",
+  );
+
+  if (snapshot.activeUsage) {
+    const merged: ActiveUsage = {
+      ...snapshot.activeUsage,
+      model: snapshot.activeUsage.model ?? sessionModel.model,
+      modelGroup: snapshot.activeUsage.modelGroup ?? inferred.name,
+    };
+    return { ...snapshot, activeUsage: merged };
+  }
+
+  return {
+    ...snapshot,
+    activeUsage: {
+      model: sessionModel.model,
+      modelGroup: inferred.name,
+      ...(sessionModel.provider ? { provider: sessionModel.provider } : {}),
+      source: "opencode-session",
+    },
+  };
+}
+
 function extractCleanup(handle: unknown): (() => Promise<void> | void) | null {
   if (typeof handle === "function") {
     return handle as () => Promise<void> | void;
@@ -258,12 +337,13 @@ export function createQuotaVanePlugin(
               : 58);
 
         try {
-          const snapshot = await getQuotaSnapshot({
+          const rawSnapshot = await getQuotaSnapshot({
             ...overrides?.engineOptions,
             refresh: parsed.refresh,
             reveal: parsed.reveal,
             now,
           });
+          const snapshot = enrichSnapshotWithSessionActive(rawSnapshot, ctx);
 
           const renderOpts = {
             ascii,

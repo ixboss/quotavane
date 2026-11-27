@@ -30,6 +30,7 @@ export type SourceKind = "cliproxyapi" | "openrouter" | "deepseek";
 export type ErrorCode =
   | "MANAGEMENT_DISABLED"
   | "AUTH_FAILED"
+  | "AUTH_LATCHED"
   | "UNREACHABLE"
   | "TIMEOUT"
   | "RATE_LIMITED"
@@ -39,6 +40,8 @@ export type ErrorCode =
   | "UNKNOWN_ERROR";
 
 export type BucketUnit = "pct" | "usd" | "credits" | "requests" | "tokens" | "unknown";
+
+export type WindowKind = "5h" | "7d" | "monthly" | "credit" | "unknown";
 
 export interface QuotaBucket {
   id: string;
@@ -51,6 +54,35 @@ export interface QuotaBucket {
   currency?: string;
   resetAt: string | null;
   window?: string;
+  windowKind?: WindowKind;
+}
+
+export interface ModelGroup {
+  id: string;
+  name: string;
+  effectiveRemainingPct: number | null;
+  bottleneckWindow: string | null;
+  soonestResetAt: string | null;
+  status: AccountStatus;
+  buckets: QuotaBucket[];
+}
+
+export interface WindowSummary {
+  window: string;
+  averageRemainingPct: number | null;
+  minRemainingPct: number | null;
+  soonestResetAt: string | null;
+  accountCount: number;
+}
+
+export interface ActiveUsage {
+  accountId?: string;
+  provider?: string;
+  modelGroup?: string;
+  model?: string;
+  label?: string;
+  lastActiveAt?: string;
+  source: "auth-files" | "opencode-session";
 }
 
 export interface SourceError {
@@ -71,8 +103,14 @@ export interface AccountQuota {
   label: string;
   status: AccountStatus;
   remainingPct: number | null;
+  effectiveRemainingPct?: number | null;
+  bottleneckWindow?: string | null;
   resetAt: string | null;
   buckets: QuotaBucket[];
+  groups?: ModelGroup[];
+  isActiveDraining?: boolean;
+  lastActiveAt?: string | null;
+  activeModel?: string | null;
   error?: SourceError;
 }
 
@@ -82,6 +120,8 @@ export interface InternalAccountQuota extends AccountQuota {
 
 export interface QuotaPool {
   provider: string;
+  modelGroup?: string;
+  modelGroupLabel?: string;
   sourceKinds: SourceKind[];
   totalAccounts: number;
   healthyAccounts: number;
@@ -89,7 +129,10 @@ export interface QuotaPool {
   deadAccounts: number;
   errorAccounts: number;
   aggregateRemainingPct: number | null;
+  effectiveRemainingPct?: number | null;
+  bottleneckWindow?: string | null;
   soonestResetAt: string | null;
+  windowSummaries?: WindowSummary[];
   health: HealthLevel;
   summaryNote?: string;
   accounts: AccountQuota[];
@@ -102,6 +145,7 @@ export interface QuotaSnapshot {
   fromCache: boolean;
   stale: boolean;
   health: HealthLevel;
+  activeUsage?: ActiveUsage | null;
   pools: QuotaPool[];
   errors: SourceError[];
   shortText: string;
@@ -113,6 +157,10 @@ export interface SourceFetchResult {
   accounts: InternalAccountQuota[];
   errors: SourceError[];
   retryAfterAt?: string | null;
+  managementAuthRejected?: {
+    httpStatus: number;
+    keyHash: string;
+  };
 }
 
 export interface QuotaSourceContext {
@@ -127,6 +175,7 @@ export interface QuotaSource {
   readonly id: string;
   readonly kind: SourceKind;
   readonly isLocal: boolean;
+  readonly authKeyHash?: string;
   fetchQuota(ctx: QuotaSourceContext): Promise<SourceFetchResult>;
 }
 

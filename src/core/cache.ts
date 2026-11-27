@@ -8,11 +8,18 @@ import {
   type QuotaSnapshot,
 } from "./types.js";
 
+export interface AuthLatchEntry {
+  rejectedKeyHash: string;
+  latchedAt: string;
+  httpStatus: number;
+}
+
 export interface CacheEnvelope {
   cacheVersion: 1;
   snapshot: QuotaSnapshot | null;
   rawLabels: Record<string, string>;
   retryAfterBySource: Record<string, number>;
+  authLatchBySource?: Record<string, AuthLatchEntry>;
 }
 
 export interface LockPayload {
@@ -34,12 +41,32 @@ export interface AcquireLockOptions {
   retryDelayMs?: number;
 }
 
+export function hashManagementKey(key: string | undefined): string {
+  return crypto
+    .createHash("sha256")
+    .update(key?.trim() ?? "", "utf8")
+    .digest("hex");
+}
+
+export function isAuthLatched(
+  envelope: CacheEnvelope,
+  sourceId: string,
+  currentKeyHash: string,
+): AuthLatchEntry | null {
+  const entry = envelope.authLatchBySource?.[sourceId];
+  if (!entry) {
+    return null;
+  }
+  return entry.rejectedKeyHash === currentKeyHash ? entry : null;
+}
+
 export function createEmptyCache(): CacheEnvelope {
   return {
     cacheVersion: 1,
     snapshot: null,
     rawLabels: {},
     retryAfterBySource: {},
+    authLatchBySource: {},
   };
 }
 
@@ -76,6 +103,33 @@ export function readCache(cacheFile: string): CacheEnvelope {
         }
       }
     }
+    const authLatchBySource: Record<string, AuthLatchEntry> = {};
+    if (
+      rec.authLatchBySource &&
+      typeof rec.authLatchBySource === "object" &&
+      !Array.isArray(rec.authLatchBySource)
+    ) {
+      for (const [k, v] of Object.entries(
+        rec.authLatchBySource as Record<string, unknown>,
+      )) {
+        if (v && typeof v === "object" && !Array.isArray(v)) {
+          const entry = v as Record<string, unknown>;
+          if (
+            typeof entry.rejectedKeyHash === "string" &&
+            entry.rejectedKeyHash.length > 0 &&
+            typeof entry.latchedAt === "string" &&
+            typeof entry.httpStatus === "number" &&
+            Number.isFinite(entry.httpStatus)
+          ) {
+            authLatchBySource[k] = {
+              rejectedKeyHash: entry.rejectedKeyHash,
+              latchedAt: entry.latchedAt,
+              httpStatus: entry.httpStatus,
+            };
+          }
+        }
+      }
+    }
     const snapshot =
       rec.snapshot &&
       typeof rec.snapshot === "object" &&
@@ -89,6 +143,7 @@ export function readCache(cacheFile: string): CacheEnvelope {
       snapshot,
       rawLabels,
       retryAfterBySource,
+      authLatchBySource,
     };
   } catch {
     return createEmptyCache();
@@ -165,6 +220,23 @@ export function parseRetryAfter(
   return null;
 }
 
+export function isProcessAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) {
+    return false;
+  }
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === "ESRCH") {
+      return false;
+    }
+    // EPERM means the process exists (owned by another user); treat as alive
+    return true;
+  }
+}
+
 export function inspectLockFile(
   lockPath: string,
   nowMs: number = Date.now(),
@@ -172,11 +244,12 @@ export function inspectLockFile(
 ): {
   exists: boolean;
   stale: boolean;
+  deadPid: boolean;
   pid: number | null;
   ageMs: number | null;
 } {
   if (!fs.existsSync(lockPath)) {
-    return { exists: false, stale: false, pid: null, ageMs: null };
+    return { exists: false, stale: false, deadPid: false, pid: null, ageMs: null };
   }
 
   try {
@@ -184,10 +257,13 @@ export function inspectLockFile(
     const parsed = JSON.parse(raw) as Partial<LockPayload>;
     if (typeof parsed.createdAt === "number" && Number.isFinite(parsed.createdAt)) {
       const ageMs = Math.max(0, nowMs - parsed.createdAt);
+      const pid = typeof parsed.pid === "number" && Number.isInteger(parsed.pid) ? parsed.pid : null;
+      const deadPid = pid !== null && !isProcessAlive(pid);
       return {
         exists: true,
-        stale: ageMs >= staleMs,
-        pid: typeof parsed.pid === "number" ? parsed.pid : null,
+        stale: deadPid || ageMs >= staleMs,
+        deadPid,
+        pid,
         ageMs,
       };
     }
@@ -201,11 +277,12 @@ export function inspectLockFile(
     return {
       exists: true,
       stale: ageMs >= staleMs,
+      deadPid: false,
       pid: null,
       ageMs,
     };
   } catch {
-    return { exists: false, stale: false, pid: null, ageMs: null };
+    return { exists: false, stale: false, deadPid: false, pid: null, ageMs: null };
   }
 }
 
@@ -270,7 +347,7 @@ export async function acquireLock(
       }
 
       const info = inspectLockFile(lockPath, now(), staleMs);
-      if (info.exists && info.stale) {
+      if (info.exists && (info.deadPid || info.stale)) {
         try {
           fs.unlinkSync(lockPath);
           reclaimedStale = true;

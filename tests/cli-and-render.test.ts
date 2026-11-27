@@ -123,7 +123,7 @@ describe("Renderer & CLI Subcommands", () => {
         `Narrow line exceeded 38 cols (${line.length}): "${line}"`,
       );
     }
-    assert.equal(narrow.includes("PROVIDER"), false, "Narrow layout should not render wide table header");
+    assert.equal(narrow.includes("MODEL FAMILY"), false, "Narrow layout should not render wide table header");
 
     const narrowAll = renderAll(snap, { columns: 38, nowMs });
     for (const line of narrowAll.split("\n")) {
@@ -135,7 +135,7 @@ describe("Renderer & CLI Subcommands", () => {
 
     // 120-col wide (Kitty)
     const wide = renderDefault(snap, { columns: 120, nowMs });
-    assert.match(wide, /PROVIDER\s+QUOTA\s+BAR\s+ACCTS\s+RESET\s+STATUS/);
+    assert.match(wide, /MODEL FAMILY\s+ACCTS\s+BOTTLENECK\s+5H\s+7D\s+STATUS/);
     assert.match(wide, /codex/);
     assert.match(wide, /deepseek/);
     assert.match(wide, /\$14\.20 USD/);

@@ -1,9 +1,12 @@
 import type {
   AccountQuota,
   AccountStatus,
+  ActiveUsage,
   HealthLevel,
+  QuotaBucket,
   QuotaPool,
   QuotaSnapshot,
+  WindowSummary,
 } from "../core/types.js";
 
 export interface RenderOptions {
@@ -22,6 +25,7 @@ interface GlyphSet {
   barEmpty: string;
   rule: string;
   reset: string;
+  pin: string;
 }
 
 const UNICODE_GLYPHS: GlyphSet = {
@@ -33,6 +37,7 @@ const UNICODE_GLYPHS: GlyphSet = {
   barEmpty: "░",
   rule: "─",
   reset: "↻",
+  pin: "▶",
 };
 
 const ASCII_GLYPHS: GlyphSet = {
@@ -44,6 +49,7 @@ const ASCII_GLYPHS: GlyphSet = {
   barEmpty: "-",
   rule: "-",
   reset: "rst",
+  pin: ">",
 };
 
 function getGlyphs(ascii: boolean): GlyphSet {
@@ -152,9 +158,81 @@ function renderBar(pct: number | null, width: number, g: GlyphSet): string {
   return g.barFull.repeat(filled) + g.barEmpty.repeat(width - filled);
 }
 
+function getPoolFamilyLabel(pool: QuotaPool): string {
+  return pool.modelGroupLabel ?? pool.provider;
+}
+
+function getPoolEffectivePct(pool: QuotaPool): number | null {
+  return pool.effectiveRemainingPct ?? pool.aggregateRemainingPct;
+}
+
+function findWindowSummary(
+  pool: QuotaPool,
+  kind: "5h" | "7d",
+): WindowSummary | undefined {
+  const summaries = pool.windowSummaries;
+  if (!summaries || summaries.length === 0) {
+    return undefined;
+  }
+  if (kind === "5h") {
+    return summaries.find((w) => w.window === "5h");
+  }
+  return (
+    summaries.find((w) => w.window === "7d") ??
+    summaries.find((w) => w.window === "monthly")
+  );
+}
+
+function findAccountWindowBucket(
+  acc: AccountQuota,
+  kind: "5h" | "7d",
+): QuotaBucket | undefined {
+  const buckets =
+    acc.buckets.length > 0 ? acc.buckets : (acc.groups?.[0]?.buckets ?? []);
+  if (kind === "5h") {
+    return buckets.find((b) => (b.windowKind ?? b.window) === "5h");
+  }
+  return (
+    buckets.find((b) => (b.windowKind ?? b.window) === "7d") ??
+    buckets.find((b) => (b.windowKind ?? b.window) === "monthly")
+  );
+}
+
+function formatWindowCell(
+  summary: WindowSummary | undefined,
+  nowMs: number,
+  g: GlyphSet,
+  ascii: boolean,
+): string {
+  if (!summary || summary.averageRemainingPct === null) {
+    return "-";
+  }
+  const pctStr = `${Math.round(summary.averageRemainingPct)}%`;
+  const rst = formatReset(summary.soonestResetAt, nowMs);
+  if (rst === "-") {
+    return pctStr;
+  }
+  return ascii ? `${pctStr} ${rst}` : `${pctStr} ${g.reset}${rst}`;
+}
+
+function renderActiveStrip(
+  active: ActiveUsage | null | undefined,
+  cols: number,
+  g: GlyphSet,
+): string | null {
+  if (!active) {
+    return null;
+  }
+  const target = active.model ?? active.modelGroup ?? active.provider ?? "active";
+  const acct = active.label ? ` (${active.label})` : "";
+  const line = `${g.pin} Active: ${target}${acct}`;
+  return cols < 60 ? truncate(line, cols) : line;
+}
+
 function formatPoolMetric(pool: QuotaPool): string {
-  if (pool.aggregateRemainingPct !== null) {
-    return `${Math.round(pool.aggregateRemainingPct)}%`;
+  const eff = getPoolEffectivePct(pool);
+  if (eff !== null) {
+    return `${Math.round(eff)}%`;
   }
   if (pool.summaryNote) {
     return pool.summaryNote;
@@ -169,8 +247,9 @@ function formatPoolMetric(pool: QuotaPool): string {
 }
 
 function formatAccountMetric(acc: AccountQuota): string {
-  if (acc.remainingPct !== null) {
-    return `${Math.round(acc.remainingPct)}%`;
+  const eff = acc.effectiveRemainingPct ?? acc.remainingPct;
+  if (eff !== null) {
+    return `${Math.round(eff)}%`;
   }
   const moneyBucket = acc.buckets.find(
     (b) => (b.unit === "usd" || b.unit === "credits") && b.remaining !== null,
@@ -258,13 +337,18 @@ export function renderDefault(
       : "cache"
     : "live";
 
+  const activeLine = renderActiveStrip(snapshot.activeUsage, cols, g);
+
   if (cols < 60) {
-    // Compact mobile layout (Termius)
+    // Compact mobile layout (Termius, < 60 cols)
     const header = truncate(
       `QuotaVane ${healthGlyph(snapshot.health, g)} [${cacheTag}]`,
       cols,
     );
     lines.push(header);
+    if (activeLine) {
+      lines.push(activeLine);
+    }
     lines.push(g.rule.repeat(Math.min(cols, 36)));
 
     if (snapshot.pools.length === 0) {
@@ -272,13 +356,36 @@ export function renderDefault(
     } else {
       for (const pool of snapshot.pools) {
         const icon = healthGlyph(pool.health, g);
-        const metric = formatPoolMetric(pool);
+        const family = getPoolFamilyLabel(pool);
         const ratio = `${pool.healthyAccounts}/${pool.totalAccounts}`;
-        const deadTag = pool.deadAccounts > 0 ? ` ${pool.deadAccounts}!` : "";
-        const rst = formatReset(pool.soonestResetAt, nowMs);
-        const rstPart = rst !== "-" ? ` ${g.reset}${rst}` : "";
-        const row = `${icon} ${pool.provider} ${metric} (${ratio}${deadTag})${rstPart}`;
-        lines.push(truncate(row, cols));
+        const w5 = findWindowSummary(pool, "5h");
+        const w7 = findWindowSummary(pool, "7d");
+        const rst = formatReset(
+          pool.soonestResetAt ?? w5?.soonestResetAt ?? w7?.soonestResetAt ?? null,
+          nowMs,
+        );
+        const rstPart =
+          rst !== "-" ? ` ${ascii ? rst : `${g.reset}${rst}`}` : "";
+
+        if (w5 || w7) {
+          const winParts: string[] = [];
+          if (w5 && w5.averageRemainingPct !== null) {
+            winParts.push(`5h:${Math.round(w5.averageRemainingPct)}%`);
+          }
+          if (w7 && w7.averageRemainingPct !== null) {
+            winParts.push(`${w7.window}:${Math.round(w7.averageRemainingPct)}%`);
+          }
+          const winText =
+            winParts.length > 0 ? winParts.join(" ") : formatPoolMetric(pool);
+          const deadTag = pool.deadAccounts > 0 ? ` ${pool.deadAccounts}!` : "";
+          const row = `${icon} ${family} ${ratio}${deadTag} ${winText}${rstPart}`;
+          lines.push(truncate(row, cols));
+        } else {
+          const metric = formatPoolMetric(pool);
+          const deadTag = pool.deadAccounts > 0 ? ` ${pool.deadAccounts}!` : "";
+          const row = `${icon} ${family} ${ratio}${deadTag} ${metric}${rstPart}`;
+          lines.push(truncate(row, cols));
+        }
       }
     }
 
@@ -287,13 +394,16 @@ export function renderDefault(
   }
 
   // Wide aligned desktop table (Kitty / >= 60 cols)
-  const tableWidth = Math.min(cols, 84);
+  const tableWidth = Math.min(Math.max(cols, 60), 92);
   lines.push(
     `QuotaVane ${healthGlyph(snapshot.health, g)}  [${snapshot.health.toUpperCase()} | ${cacheTag}]`,
   );
+  if (activeLine) {
+    lines.push(activeLine);
+  }
   lines.push(g.rule.repeat(tableWidth));
   lines.push(
-    `${padRight("PROVIDER", 15)} ${padRight("QUOTA", 12)} ${padRight("BAR", 12)} ${padRight("ACCTS", 10)} ${padRight("RESET", 9)} STATUS`,
+    `${padRight("MODEL FAMILY", 14)} ${padRight("ACCTS", 8)} ${padRight("BOTTLENECK", 16)} ${padRight("5H", 13)} ${padRight("7D", 13)} STATUS`,
   );
   lines.push(g.rule.repeat(tableWidth));
 
@@ -302,20 +412,29 @@ export function renderDefault(
   } else {
     for (const pool of snapshot.pools) {
       const icon = healthGlyph(pool.health, g);
-      const metric = formatPoolMetric(pool);
-      const bar = renderBar(pool.aggregateRemainingPct, 10, g);
+      const family = getPoolFamilyLabel(pool);
+      const eff = getPoolEffectivePct(pool);
+      const bottleneckCell =
+        eff !== null
+          ? `${renderBar(eff, 10, g)} ${padLeft(`${Math.round(eff)}%`, 4)}`
+          : formatPoolMetric(pool);
       const accts =
         pool.deadAccounts > 0
-          ? `${pool.healthyAccounts}/${pool.totalAccounts} (${pool.deadAccounts}!)`
+          ? `${pool.healthyAccounts}/${pool.totalAccounts}(${pool.deadAccounts}!)`
           : `${pool.healthyAccounts}/${pool.totalAccounts}`;
-      const rst = formatReset(pool.soonestResetAt, nowMs);
+      const w5 = findWindowSummary(pool, "5h");
+      const w7 = findWindowSummary(pool, "7d");
+      const cell5h = formatWindowCell(w5, nowMs, g, ascii);
+      const cell7d = formatWindowCell(w7, nowMs, g, ascii);
       const statusText =
         pool.deadAccounts > 0
           ? `${icon} ${pool.deadAccounts} DEAD`
-          : `${icon} ${pool.health.toUpperCase()}`;
+          : pool.health === "warn" && pool.bottleneckWindow
+            ? `${icon} WARN (${pool.bottleneckWindow})`
+            : `${icon} ${pool.health.toUpperCase()}`;
 
       lines.push(
-        `${padRight(pool.provider, 15)} ${padRight(metric, 12)} ${padRight(bar, 12)} ${padRight(accts, 10)} ${padRight(rst, 9)} ${statusText}`,
+        `${padRight(family, 14)} ${padRight(accts, 8)} ${padRight(bottleneckCell, 16)} ${padRight(cell5h, 13)} ${padRight(cell7d, 13)} ${statusText}`,
       );
     }
   }
@@ -340,6 +459,8 @@ export function renderAll(
       : "cache"
     : "live";
 
+  const activeLine = renderActiveStrip(snapshot.activeUsage, cols, g);
+
   if (cols < 60) {
     lines.push(
       truncate(
@@ -347,27 +468,51 @@ export function renderAll(
         cols,
       ),
     );
+    if (activeLine) {
+      lines.push(activeLine);
+    }
     lines.push(g.rule.repeat(Math.min(cols, 36)));
 
     if (snapshot.pools.length === 0) {
       lines.push("No accounts available.");
     } else {
       for (const pool of snapshot.pools) {
+        const family = getPoolFamilyLabel(pool);
         lines.push(
           truncate(
-            `[${pool.provider}] ${formatPoolMetric(pool)} (${pool.healthyAccounts}/${pool.totalAccounts})`,
+            `[${family}] ${formatPoolMetric(pool)} (${pool.healthyAccounts}/${pool.totalAccounts})`,
             cols,
           ),
         );
         for (const acc of pool.accounts) {
           const icon = statusGlyph(acc.status, g);
-          const metric = formatAccountMetric(acc);
+          const drainMark = acc.isActiveDraining ? (ascii ? "*" : g.pin) : "";
+          const b5 = findAccountWindowBucket(acc, "5h");
+          const b7 = findAccountWindowBucket(acc, "7d");
+          let metricPart: string;
+          if (b5 || b7) {
+            const parts: string[] = [];
+            if (b5 && b5.remainingPct !== null) {
+              parts.push(`5h:${Math.round(b5.remainingPct)}%`);
+            }
+            if (b7 && b7.remainingPct !== null) {
+              parts.push(`${b7.windowKind ?? "7d"}:${Math.round(b7.remainingPct)}%`);
+            }
+            metricPart = parts.length > 0 ? parts.join(" ") : formatAccountMetric(acc);
+          } else {
+            metricPart = formatAccountMetric(acc);
+          }
           const rst = formatReset(acc.resetAt, nowMs);
-          const rstPart = rst !== "-" ? ` ${g.reset}${rst}` : "";
-          const labelBudget = Math.max(8, cols - metric.length - rstPart.length - icon.length - 4);
+          const rstPart =
+            rst !== "-" ? ` ${ascii ? rst : `${g.reset}${rst}`}` : "";
+          const prefix = `${drainMark}${icon}`;
+          const labelBudget = Math.max(
+            6,
+            cols - metricPart.length - rstPart.length - prefix.length - 4,
+          );
           lines.push(
             truncate(
-              ` ${icon} ${truncate(acc.label, labelBudget)} ${metric}${rstPart}`,
+              ` ${prefix} ${truncate(acc.label, labelBudget)} ${metricPart}${rstPart}`,
               cols,
             ),
           );
@@ -379,26 +524,46 @@ export function renderAll(
     return lines.join("\n");
   }
 
-  const tableWidth = Math.min(cols, 92);
+  const tableWidth = Math.min(Math.max(cols, 60), 96);
   lines.push(
     `QuotaVane Accounts ${healthGlyph(snapshot.health, g)}  [${snapshot.health.toUpperCase()} | ${cacheTag}]`,
   );
+  if (activeLine) {
+    lines.push(activeLine);
+  }
   lines.push(g.rule.repeat(tableWidth));
 
   if (snapshot.pools.length === 0) {
     lines.push("No accounts available.");
   } else {
     for (const pool of snapshot.pools) {
+      const family = getPoolFamilyLabel(pool);
+      const provTag =
+        family.toLowerCase() !== pool.provider.toLowerCase()
+          ? ` [${pool.provider}]`
+          : "";
       lines.push(
-        `${pool.provider.toUpperCase()}  (${pool.healthyAccounts}/${pool.totalAccounts} ok${pool.deadAccounts > 0 ? `, ${pool.deadAccounts} dead` : ""})`,
+        `${family.toUpperCase()}${provTag}  (${pool.healthyAccounts}/${pool.totalAccounts} ok${pool.deadAccounts > 0 ? `, ${pool.deadAccounts} dead` : ""})`,
       );
       for (const acc of pool.accounts) {
         const icon = statusGlyph(acc.status, g);
+        const eff = acc.effectiveRemainingPct ?? acc.remainingPct;
         const metric = formatAccountMetric(acc);
-        const bar = renderBar(acc.remainingPct, 10, g);
+        const bar = renderBar(eff, 10, g);
+        const b5 = findAccountWindowBucket(acc, "5h");
+        const b7 = findAccountWindowBucket(acc, "7d");
+        const w5Str =
+          b5 && b5.remainingPct !== null ? `5h:${Math.round(b5.remainingPct)}%` : "5h:-";
+        const w7Str =
+          b7 && b7.remainingPct !== null
+            ? `${b7.windowKind === "monthly" ? "mo" : "7d"}:${Math.round(b7.remainingPct)}%`
+            : "7d:-";
+        const splitStr = b5 || b7 ? `${padRight(w5Str, 8)} ${padRight(w7Str, 8)}` : padRight("-", 17);
         const rst = formatReset(acc.resetAt, nowMs);
+        const drainPrefix = acc.isActiveDraining ? `${g.pin} ` : "  ";
+        const drainBadge = acc.isActiveDraining ? " [ACTIVE]" : "";
         lines.push(
-          `  ${padRight(acc.label, 24)} ${padLeft(metric, 10)}  ${bar}  ${padRight(rst, 8)} ${icon} ${acc.status}`,
+          `${drainPrefix}${padRight(acc.label, 22)} ${padLeft(metric, 9)} ${bar}  ${splitStr} ${padRight(rst, 7)} ${icon} ${acc.status}${drainBadge}`,
         );
       }
       lines.push("");
@@ -426,10 +591,11 @@ export function renderOneline(
   }
 
   const parts = snapshot.pools.map((pool) => {
-    const code = shortProviderCode(pool.provider);
+    const code = shortProviderCode(pool.modelGroup ?? pool.provider);
+    const eff = getPoolEffectivePct(pool);
     const metric =
-      pool.aggregateRemainingPct !== null
-        ? `${Math.round(pool.aggregateRemainingPct)}%`
+      eff !== null
+        ? `${Math.round(eff)}%`
         : pool.summaryNote?.split(" ")[0] ??
           (pool.deadAccounts > 0 ? "DEAD" : "N/A");
     const countPart =
@@ -461,10 +627,11 @@ export function renderStatusline(
   }
 
   const parts = snapshot.pools.slice(0, 4).map((pool) => {
-    const code = shortProviderCode(pool.provider);
+    const code = shortProviderCode(pool.modelGroup ?? pool.provider);
+    const eff = getPoolEffectivePct(pool);
     const metric =
-      pool.aggregateRemainingPct !== null
-        ? `${Math.round(pool.aggregateRemainingPct)}%`
+      eff !== null
+        ? `${Math.round(eff)}%`
         : pool.summaryNote?.split(" ")[0] ??
           (pool.deadAccounts > 0 ? "DEAD" : "N/A");
     const deadMark = pool.deadAccounts > 0 ? "!" : "";

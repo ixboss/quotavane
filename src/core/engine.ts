@@ -1,8 +1,10 @@
 import {
   acquireLock,
+  isAuthLatched,
   isWithinCooldown,
   readCache,
   writeCacheAtomic,
+  type AuthLatchEntry,
   type CacheEnvelope,
 } from "./cache.js";
 import {
@@ -11,7 +13,10 @@ import {
   getAppPaths,
   loadConfig,
 } from "./config.js";
-import { createCliProxyApiSources } from "./sources/cliproxyapi.js";
+import {
+  createCliProxyApiSources,
+  inferModelGroup,
+} from "./sources/cliproxyapi.js";
 import { DeepSeekSource } from "./sources/deepseek.js";
 import { OpenRouterSource } from "./sources/openrouter.js";
 import {
@@ -19,14 +24,17 @@ import {
   LOCAL_TIMEOUT_MS,
   SCHEMA_VERSION,
   type AccountQuota,
+  type ActiveUsage,
   type HealthLevel,
   type InternalAccountQuota,
+  type ModelGroup,
   type QuotaPool,
   type QuotaSnapshot,
   type QuotaSource,
   type QvaneConfig,
   type SourceError,
   type SourceKind,
+  type WindowSummary,
 } from "./types.js";
 
 export interface EngineOptions {
@@ -125,20 +133,297 @@ function derivePoolSummaryNote(accounts: AccountQuota[]): string | undefined {
   return `${formatMoney(primary.remaining, primary.currency)} ${primary.currency || "USD"}`.trim();
 }
 
+function windowOrderRank(windowName: string): number {
+  switch (windowName) {
+    case "5h":
+      return 0;
+    case "7d":
+      return 1;
+    case "monthly":
+      return 2;
+    case "credit":
+      return 3;
+    default:
+      return 4;
+  }
+}
+
+function windowSeverityRank(windowName: string | null | undefined): number {
+  switch (windowName) {
+    case "7d":
+      return 4;
+    case "monthly":
+      return 3;
+    case "5h":
+      return 2;
+    case "credit":
+      return 1;
+    default:
+      return 0;
+  }
+}
+
+function normalizeAccountGroups(
+  acc: AccountQuota,
+  warnThresholdPct: number,
+): ModelGroup[] {
+  if (acc.groups && acc.groups.length > 0) {
+    return acc.groups;
+  }
+  if (acc.buckets.length === 0) {
+    return [];
+  }
+  const inferred = inferModelGroup(undefined, acc.provider);
+  let effectiveRemainingPct: number | null = null;
+  let bottleneckWindow: string | null = null;
+  for (const b of acc.buckets) {
+    if (b.remainingPct === null || !Number.isFinite(b.remainingPct)) {
+      continue;
+    }
+    const win =
+      b.windowKind && b.windowKind !== "unknown"
+        ? b.windowKind
+        : (b.window ?? (b.unit === "usd" || b.unit === "credits" ? "credit" : b.id));
+    if (effectiveRemainingPct === null || b.remainingPct < effectiveRemainingPct) {
+      effectiveRemainingPct = b.remainingPct;
+      bottleneckWindow = win;
+    } else if (
+      b.remainingPct === effectiveRemainingPct &&
+      windowSeverityRank(win) > windowSeverityRank(bottleneckWindow)
+    ) {
+      bottleneckWindow = win;
+    }
+  }
+  if (effectiveRemainingPct === null && acc.remainingPct !== null) {
+    effectiveRemainingPct = acc.remainingPct;
+  }
+  const resetDates = acc.buckets
+    .map((b) => b.resetAt)
+    .concat(acc.resetAt)
+    .filter((v): v is string => v !== null && Number.isFinite(Date.parse(v)))
+    .sort((a, b) => Date.parse(a) - Date.parse(b));
+  const status =
+    acc.status !== "OK" && acc.status !== "WARN" && acc.status !== "EXHAUSTED"
+      ? acc.status
+      : effectiveRemainingPct === null
+        ? acc.status
+        : effectiveRemainingPct <= 0
+          ? "EXHAUSTED"
+          : effectiveRemainingPct < warnThresholdPct
+            ? "WARN"
+            : "OK";
+  return [
+    {
+      id: inferred.id,
+      name: inferred.name,
+      effectiveRemainingPct,
+      bottleneckWindow,
+      soonestResetAt: resetDates[0] ?? null,
+      status,
+      buckets: acc.buckets,
+    },
+  ];
+}
+
+function computeWindowSummaries(accounts: AccountQuota[]): WindowSummary[] {
+  const byWindow = new Map<
+    string,
+    { pcts: number[]; resets: string[]; count: number }
+  >();
+
+  for (const acc of accounts) {
+    const seenInAccount = new Set<string>();
+    for (const b of acc.buckets) {
+      const win =
+        b.windowKind && b.windowKind !== "unknown"
+          ? b.windowKind
+          : b.window
+            ? b.window
+            : b.unit === "usd" || b.unit === "credits"
+              ? "credit"
+              : null;
+      if (!win || seenInAccount.has(win)) {
+        continue;
+      }
+      seenInAccount.add(win);
+      const entry = byWindow.get(win) ?? { pcts: [], resets: [], count: 0 };
+      entry.count++;
+      if (b.remainingPct !== null && Number.isFinite(b.remainingPct)) {
+        entry.pcts.push(b.remainingPct);
+      }
+      if (b.resetAt && Number.isFinite(Date.parse(b.resetAt))) {
+        entry.resets.push(b.resetAt);
+      }
+      byWindow.set(win, entry);
+    }
+  }
+
+  const summaries: WindowSummary[] = [];
+  for (const [window, data] of byWindow.entries()) {
+    const averageRemainingPct =
+      data.pcts.length > 0
+        ? Math.round(
+            (data.pcts.reduce((sum, v) => sum + v, 0) / data.pcts.length) * 10,
+          ) / 10
+        : null;
+    const minRemainingPct =
+      data.pcts.length > 0 ? Math.min(...data.pcts) : null;
+    data.resets.sort((a, b) => Date.parse(a) - Date.parse(b));
+    summaries.push({
+      window,
+      averageRemainingPct,
+      minRemainingPct,
+      soonestResetAt: data.resets[0] ?? null,
+      accountCount: data.count,
+    });
+  }
+
+  summaries.sort(
+    (a, b) =>
+      windowOrderRank(a.window) - windowOrderRank(b.window) ||
+      a.window.localeCompare(b.window),
+  );
+  return summaries;
+}
+
+export function resolveActiveUsage(accounts: AccountQuota[]): ActiveUsage | null {
+  let winner: AccountQuota | null = null;
+  let winnerMs = -Infinity;
+
+  for (const acc of accounts) {
+    if (acc.lastActiveAt) {
+      const ts = Date.parse(acc.lastActiveAt);
+      if (Number.isFinite(ts) && ts > winnerMs) {
+        winnerMs = ts;
+        winner = acc;
+      }
+    }
+  }
+
+  if (!winner) {
+    winner = accounts.find((a) => a.isActiveDraining === true) ?? null;
+  }
+
+  if (!winner) {
+    return null;
+  }
+
+  winner.isActiveDraining = true;
+
+  const inferredGroup = winner.activeModel
+    ? inferModelGroup(winner.activeModel, winner.provider).name
+    : (winner.groups?.[0]?.name ?? inferModelGroup(undefined, winner.provider).name);
+
+  return {
+    accountId: winner.id,
+    provider: winner.provider,
+    modelGroup: inferredGroup,
+    ...(winner.activeModel ? { model: winner.activeModel } : {}),
+    label: winner.label,
+    ...(winner.lastActiveAt ? { lastActiveAt: winner.lastActiveAt } : {}),
+    source: "auth-files",
+  };
+}
+
 export function aggregatePools(
   accounts: AccountQuota[],
   warnThresholdPct: number,
 ): QuotaPool[] {
-  const byProvider = new Map<string, AccountQuota[]>();
+  // 1. Discover (provider, modelGroup) buckets from grouped accounts
+  const poolEntries = new Map<
+    string,
+    {
+      provider: string;
+      modelGroup: string;
+      modelGroupLabel: string;
+      accounts: AccountQuota[];
+    }
+  >();
+  const groupsByProvider = new Map<string, Set<string>>();
+  const ungroupedByProvider = new Map<string, AccountQuota[]>();
+
   for (const acc of accounts) {
-    const key = acc.provider.toLowerCase();
-    const list = byProvider.get(key) ?? [];
-    list.push(acc);
-    byProvider.set(key, list);
+    const provider = acc.provider.toLowerCase();
+    const groups = normalizeAccountGroups(acc, warnThresholdPct);
+
+    if (groups.length === 0) {
+      const list = ungroupedByProvider.get(provider) ?? [];
+      list.push(acc);
+      ungroupedByProvider.set(provider, list);
+      continue;
+    }
+
+    const activeGroupId =
+      acc.isActiveDraining && acc.activeModel
+        ? inferModelGroup(acc.activeModel, provider).id
+        : null;
+
+    for (const grp of groups) {
+      const key = `${provider}::${grp.id}`;
+      let entry = poolEntries.get(key);
+      if (!entry) {
+        entry = {
+          provider,
+          modelGroup: grp.id,
+          modelGroupLabel: grp.name,
+          accounts: [],
+        };
+        poolEntries.set(key, entry);
+      }
+      const pSet = groupsByProvider.get(provider) ?? new Set<string>();
+      pSet.add(key);
+      groupsByProvider.set(provider, pSet);
+
+      const isTerminalAccStatus =
+        acc.status === "AUTH_DEAD" ||
+        acc.status === "RATE_LIMITED" ||
+        acc.status === "ERR";
+
+      const isDrainingInGroup =
+        acc.isActiveDraining === true &&
+        (activeGroupId === null || activeGroupId === grp.id);
+
+      entry.accounts.push({
+        ...acc,
+        status: isTerminalAccStatus ? acc.status : grp.status,
+        remainingPct: grp.effectiveRemainingPct,
+        effectiveRemainingPct: grp.effectiveRemainingPct,
+        bottleneckWindow: grp.bottleneckWindow,
+        resetAt: grp.soonestResetAt ?? acc.resetAt,
+        buckets: grp.buckets,
+        groups: [grp],
+        ...(isDrainingInGroup ? { isActiveDraining: true } : { isActiveDraining: undefined }),
+      });
+    }
   }
 
+  // 2. Attach ungrouped accounts (e.g. AUTH_DEAD/ERR/legacy) to their provider's pools
+  for (const [provider, ungrouped] of ungroupedByProvider.entries()) {
+    const existingKeys = groupsByProvider.get(provider);
+    if (existingKeys && existingKeys.size > 0) {
+      for (const key of existingKeys) {
+        const entry = poolEntries.get(key)!;
+        for (const acc of ungrouped) {
+          entry.accounts.push({ ...acc });
+        }
+      }
+    } else {
+      const inferred = inferModelGroup(undefined, provider);
+      const key = `${provider}::${inferred.id}`;
+      const entry = {
+        provider,
+        modelGroup: inferred.id,
+        modelGroupLabel: inferred.name,
+        accounts: ungrouped.map((a) => ({ ...a })),
+      };
+      poolEntries.set(key, entry);
+    }
+  }
+
+  // 3. Aggregate metrics per (provider, modelGroup) pool
   const pools: QuotaPool[] = [];
-  for (const [provider, group] of byProvider.entries()) {
+  for (const entry of poolEntries.values()) {
+    const group = entry.accounts;
     const sourceKinds = [...new Set(group.map((a) => a.sourceKind))] as SourceKind[];
     const totalAccounts = group.length;
     let healthyAccounts = 0;
@@ -167,10 +452,10 @@ export function aggregatePools(
     }
 
     const numericPcts = group
-      .map((a) => a.remainingPct)
-      .filter((v): v is number => v !== null && Number.isFinite(v));
+      .map((a) => a.effectiveRemainingPct ?? a.remainingPct)
+      .filter((v): v is number => v !== null && v !== undefined && Number.isFinite(v));
 
-    const aggregateRemainingPct =
+    const effectiveRemainingPct =
       numericPcts.length > 0
         ? Math.round(
             (numericPcts.reduce((sum, v) => sum + v, 0) / numericPcts.length) *
@@ -178,8 +463,47 @@ export function aggregatePools(
           ) / 10
         : null;
 
+    const windowSummaries = computeWindowSummaries(group);
+
+    // Derive pool bottleneckWindow from most constrained account (or lowest window summary)
+    let bottleneckWindow: string | null = null;
+    let lowestAccPct: number | null = null;
+    for (const acc of group) {
+      const pct = acc.effectiveRemainingPct ?? acc.remainingPct;
+      if (pct === null || pct === undefined || !Number.isFinite(pct) || !acc.bottleneckWindow) {
+        continue;
+      }
+      if (lowestAccPct === null || pct < lowestAccPct) {
+        lowestAccPct = pct;
+        bottleneckWindow = acc.bottleneckWindow;
+      } else if (
+        pct === lowestAccPct &&
+        windowSeverityRank(acc.bottleneckWindow) > windowSeverityRank(bottleneckWindow)
+      ) {
+        bottleneckWindow = acc.bottleneckWindow;
+      }
+    }
+    if (!bottleneckWindow && windowSummaries.length > 0) {
+      let minWinPct: number | null = null;
+      for (const ws of windowSummaries) {
+        if (ws.averageRemainingPct === null) {
+          continue;
+        }
+        if (minWinPct === null || ws.averageRemainingPct < minWinPct) {
+          minWinPct = ws.averageRemainingPct;
+          bottleneckWindow = ws.window;
+        } else if (
+          ws.averageRemainingPct === minWinPct &&
+          windowSeverityRank(ws.window) > windowSeverityRank(bottleneckWindow)
+        ) {
+          bottleneckWindow = ws.window;
+        }
+      }
+    }
+
     const resetDates = group
       .map((a) => a.resetAt)
+      .concat(windowSummaries.map((w) => w.soonestResetAt))
       .filter((v): v is string => v !== null && Number.isFinite(Date.parse(v)))
       .sort((a, b) => Date.parse(a) - Date.parse(b));
     const soonestResetAt = resetDates[0] ?? null;
@@ -192,7 +516,7 @@ export function aggregatePools(
     } else if (
       warnAccounts > 0 ||
       errorAccounts > 0 ||
-      (aggregateRemainingPct !== null && aggregateRemainingPct < warnThresholdPct)
+      (effectiveRemainingPct !== null && effectiveRemainingPct < warnThresholdPct)
     ) {
       health = "warn";
     } else {
@@ -202,22 +526,31 @@ export function aggregatePools(
     const summaryNote = derivePoolSummaryNote(group);
 
     pools.push({
-      provider,
+      provider: entry.provider,
+      modelGroup: entry.modelGroup,
+      modelGroupLabel: entry.modelGroupLabel,
       sourceKinds,
       totalAccounts,
       healthyAccounts,
       warnAccounts,
       deadAccounts,
       errorAccounts,
-      aggregateRemainingPct,
+      aggregateRemainingPct: effectiveRemainingPct,
+      effectiveRemainingPct,
+      bottleneckWindow,
       soonestResetAt,
+      ...(windowSummaries.length > 0 ? { windowSummaries } : {}),
       health,
       ...(summaryNote ? { summaryNote } : {}),
       accounts: group,
     });
   }
 
-  pools.sort((a, b) => a.provider.localeCompare(b.provider));
+  pools.sort(
+    (a, b) =>
+      a.provider.localeCompare(b.provider) ||
+      (a.modelGroup ?? "").localeCompare(b.modelGroup ?? ""),
+  );
   return pools;
 }
 
@@ -227,7 +560,7 @@ export function computeOverallHealth(
 ): HealthLevel {
   if (
     pools.some((p) => p.deadAccounts > 0 || p.health === "dead") ||
-    errors.some((e) => e.code === "AUTH_FAILED")
+    errors.some((e) => e.code === "AUTH_FAILED" || e.code === "AUTH_LATCHED")
   ) {
     return "dead";
   }
@@ -278,7 +611,18 @@ export function buildShortText(
   nowMs: number,
 ): string {
   const lines: string[] = [];
-  const totalDead = pools.reduce((acc, p) => acc + p.deadAccounts, 0);
+  const deadIds = new Set<string>();
+  for (const p of pools) {
+    for (const acc of p.accounts) {
+      if (acc.status === "AUTH_DEAD") {
+        deadIds.add(acc.id);
+      }
+    }
+  }
+  const totalDead =
+    deadIds.size > 0
+      ? deadIds.size
+      : pools.reduce((acc, p) => acc + p.deadAccounts, 0);
   const headerTag =
     health === "ok"
       ? "OK"
@@ -300,9 +644,11 @@ export function buildShortText(
 
   const maxPoolLines = pools.length > 3 ? 2 : 3;
   for (const pool of pools.slice(0, maxPoolLines)) {
+    const poolName = pool.modelGroupLabel ?? pool.provider;
+    const eff = pool.effectiveRemainingPct ?? pool.aggregateRemainingPct;
     const metric =
-      pool.aggregateRemainingPct !== null
-        ? `${Math.round(pool.aggregateRemainingPct)}%`
+      eff !== null
+        ? `${Math.round(eff)}%`
         : pool.summaryNote ?? (pool.deadAccounts > 0 ? "DEAD" : "N/A");
     const counts =
       pool.totalAccounts > 1
@@ -311,18 +657,19 @@ export function buildShortText(
           ? " (dead)"
           : "";
     const rst = formatCompactReset(pool.soonestResetAt, nowMs);
-    lines.push(`${pool.provider}: ${metric}${counts}${rst}`);
+    lines.push(`${poolName}: ${metric}${counts}${rst}`);
   }
 
   if (pools.length > maxPoolLines) {
     const rest = pools.slice(maxPoolLines);
     const restSummary = rest
       .map((p) => {
+        const eff = p.effectiveRemainingPct ?? p.aggregateRemainingPct;
         const m =
-          p.aggregateRemainingPct !== null
-            ? `${Math.round(p.aggregateRemainingPct)}%`
+          eff !== null
+            ? `${Math.round(eff)}%`
             : p.summaryNote ?? "N/A";
-        return `${p.provider}:${m}`;
+        return `${p.modelGroupLabel ?? p.provider}:${m}`;
       })
       .join(" ");
     lines.push(restSummary.slice(0, 72));
@@ -348,11 +695,24 @@ function projectSnapshot(
     })),
   }));
 
+  let activeUsage = snapshot.activeUsage;
+  if (activeUsage) {
+    const unmasked =
+      reveal && activeUsage.accountId && rawLabels[activeUsage.accountId]
+        ? rawLabels[activeUsage.accountId]!
+        : activeUsage.label;
+    activeUsage = {
+      ...activeUsage,
+      ...(unmasked !== undefined ? { label: unmasked } : {}),
+    };
+  }
+
   return {
     ...snapshot,
     generatedAt: new Date(meta.nowMs).toISOString(),
     fromCache: meta.fromCache,
     stale: meta.stale,
+    ...(activeUsage !== undefined ? { activeUsage } : {}),
     pools,
   };
 }
@@ -360,6 +720,23 @@ function projectSnapshot(
 function stripRawLabel(acc: InternalAccountQuota): AccountQuota {
   const { rawLabel: _omitted, ...publicAcc } = acc;
   return publicAcc;
+}
+
+function hasLatchedKeyChanged(
+  cache: CacheEnvelope,
+  sources: QuotaSource[],
+): boolean {
+  const latches = cache.authLatchBySource;
+  if (!latches) {
+    return false;
+  }
+  for (const src of sources) {
+    const entry = latches[src.id];
+    if (entry && src.authKeyHash !== undefined && entry.rejectedKeyHash !== src.authKeyHash) {
+      return true;
+    }
+  }
+  return false;
 }
 
 export async function getQuotaSnapshot(
@@ -382,9 +759,11 @@ export async function getQuotaSnapshot(
   const sources = options?.sources ?? buildSourcesFromConfig(config);
 
   // Fast path: cooldown cache hit without taking lock or hitting network
+  // (bypass cooldown if a previously latched management key has now changed)
   const initialCache = readCache(cacheFile);
   if (
     !refresh &&
+    !hasLatchedKeyChanged(initialCache, sources) &&
     initialCache.snapshot &&
     isWithinCooldown(initialCache.snapshot, config.cooldownSeconds, now())
   ) {
@@ -439,6 +818,7 @@ export async function getQuotaSnapshot(
     const nowMs = now();
     if (
       !refresh &&
+      !hasLatchedKeyChanged(latestCache, sources) &&
       latestCache.snapshot &&
       isWithinCooldown(latestCache.snapshot, config.cooldownSeconds, nowMs)
     ) {
@@ -459,14 +839,24 @@ export async function getQuotaSnapshot(
       }
     }
 
+    const nextAuthLatch: Record<string, AuthLatchEntry> = {
+      ...(latestCache.authLatchBySource ?? {}),
+    };
+
     const activeSources: QuotaSource[] = [];
     const blockedErrors: SourceError[] = [];
     const preservedAccounts: InternalAccountQuota[] = [];
 
     const cachedAccountsBySource = new Map<string, AccountQuota[]>();
+    const seenCachedAccountIds = new Set<string>();
     if (latestCache.snapshot) {
       for (const pool of latestCache.snapshot.pools) {
         for (const acc of pool.accounts) {
+          const dedupKey = `${acc.sourceId}::${acc.id}::${pool.modelGroup ?? ""}`;
+          if (seenCachedAccountIds.has(dedupKey)) {
+            continue;
+          }
+          seenCachedAccountIds.add(dedupKey);
           const list = cachedAccountsBySource.get(acc.sourceId) ?? [];
           list.push(acc);
           cachedAccountsBySource.set(acc.sourceId, list);
@@ -475,6 +865,30 @@ export async function getQuotaSnapshot(
     }
 
     for (const src of sources) {
+      // Anti-30m-Lockout 1-Strike Latch: block all subsequent HTTP requests
+      // for this instance until the configured management key changes.
+      const latched =
+        src.authKeyHash !== undefined
+          ? isAuthLatched(latestCache, src.id, src.authKeyHash)
+          : null;
+      if (latched) {
+        nextAuthLatch[src.id] = latched;
+        blockedErrors.push({
+          sourceId: src.id,
+          sourceKind: src.kind,
+          code: "AUTH_LATCHED",
+          httpStatus: latched.httpStatus,
+          message: `Management auth 1-strike latch active for ${src.id} (previous HTTP ${latched.httpStatus} at ${latched.latchedAt}); HTTP requests blocked to prevent 30m lockout until management key changes.`,
+          hint: "Update QVANE_CPA_KEY or managementKey in config.json to clear the latch.",
+        });
+        continue;
+      }
+
+      // If key changed since previous latch, clear old latch before attempting request
+      if (nextAuthLatch[src.id]) {
+        delete nextAuthLatch[src.id];
+      }
+
       const deadline = nextRetryAfter[src.id];
       if (deadline && deadline > nowMs) {
         const isoDeadline = new Date(deadline).toISOString();
@@ -534,6 +948,16 @@ export async function getQuotaSnapshot(
       allInternalAccounts.push(...result.accounts);
       allErrors.push(...result.errors);
 
+      if (result.managementAuthRejected) {
+        nextAuthLatch[src.id] = {
+          rejectedKeyHash: result.managementAuthRejected.keyHash,
+          latchedAt: new Date(now()).toISOString(),
+          httpStatus: result.managementAuthRejected.httpStatus,
+        };
+      } else {
+        delete nextAuthLatch[src.id];
+      }
+
       if (result.retryAfterAt) {
         const retryMs = Date.parse(result.retryAfterAt);
         if (Number.isFinite(retryMs) && retryMs > now()) {
@@ -549,6 +973,7 @@ export async function getQuotaSnapshot(
       publicAccounts.push(stripRawLabel(acc));
     }
 
+    const activeUsage = resolveActiveUsage(publicAccounts);
     const fetchedAtMs = now();
     const fetchedAtIso = new Date(fetchedAtMs).toISOString();
     const pools = aggregatePools(publicAccounts, config.warnThresholdPct);
@@ -562,6 +987,7 @@ export async function getQuotaSnapshot(
       fromCache: false,
       stale: false,
       health,
+      ...(activeUsage ? { activeUsage } : {}),
       pools,
       errors: allErrors,
       shortText,
@@ -572,6 +998,7 @@ export async function getQuotaSnapshot(
       snapshot: maskedSnapshot,
       rawLabels,
       retryAfterBySource: nextRetryAfter,
+      authLatchBySource: nextAuthLatch,
     };
     writeCacheAtomic(cacheFile, nextEnvelope);
 

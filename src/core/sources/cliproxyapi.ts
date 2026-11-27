@@ -65,6 +65,26 @@ function toIsoDate(val: unknown): string | null {
   return null;
 }
 
+const ANTIGRAVITY_PROD_QUOTA_URL =
+  "https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary";
+const ANTIGRAVITY_DAILY_QUOTA_URL =
+  "https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary";
+const ANTIGRAVITY_USER_AGENT = "antigravity/1.104.0 linux/amd64";
+const TEN_MINUTES_MS = 10 * 60 * 1000;
+
+const BUILTIN_APICALL_PROVIDERS = new Set([
+  "antigravity",
+  "claude",
+  "anthropic",
+  "codex",
+  "openai",
+  "kimi",
+  "moonshot",
+  "xai",
+  "gemini",
+  "google",
+]);
+
 function getFallbackQuotaUrl(provider: string): string {
   switch (provider.toLowerCase()) {
     case "codex":
@@ -74,6 +94,7 @@ function getFallbackQuotaUrl(provider: string): string {
     case "anthropic":
       return "https://api.anthropic.com/api/oauth/usage";
     case "antigravity":
+      return ANTIGRAVITY_PROD_QUOTA_URL;
     case "gemini":
     case "google":
       return "https://cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels";
@@ -82,19 +103,272 @@ function getFallbackQuotaUrl(provider: string): string {
   }
 }
 
+function buildAntigravityApiCallPayload(
+  authIndex: string | number,
+  url: string,
+  projectId: string | null,
+): Record<string, unknown> {
+  return {
+    auth_index: authIndex,
+    method: "POST",
+    url,
+    header: {
+      Authorization: "Bearer $TOKEN$",
+      "Content-Type": "application/json",
+      "User-Agent": ANTIGRAVITY_USER_AGENT,
+    },
+    data: JSON.stringify(projectId ? { project: projectId } : {}),
+  };
+}
+
+function buildFallbackApiCallPayload(file: RawAuthFile): Record<string, unknown> {
+  switch (file.provider.toLowerCase()) {
+    case "antigravity":
+      return buildAntigravityApiCallPayload(
+        file.authIndex,
+        ANTIGRAVITY_PROD_QUOTA_URL,
+        file.projectId,
+      );
+    case "codex":
+    case "openai":
+      return {
+        auth_index: file.authIndex,
+        method: "GET",
+        url: "https://chatgpt.com/backend-api/wham/usage",
+        header: {
+          Authorization: "Bearer $TOKEN$",
+          Accept: "application/json",
+        },
+      };
+    case "claude":
+    case "anthropic":
+      return {
+        auth_index: file.authIndex,
+        method: "GET",
+        url: "https://api.anthropic.com/api/oauth/usage",
+        header: {
+          Authorization: "Bearer $TOKEN$",
+          Accept: "application/json",
+          "anthropic-beta": "oauth-2025-04-20",
+        },
+      };
+    default:
+      return {
+        auth_index: file.authIndex,
+        method: "GET",
+        url: getFallbackQuotaUrl(file.provider),
+      };
+  }
+}
+
+function extractQuotaProviders(payload: unknown): Set<string> | null {
+  let list: unknown[] | null = null;
+  if (Array.isArray(payload)) {
+    list = payload;
+  } else if (
+    typeof payload === "object" &&
+    payload !== null &&
+    Array.isArray((payload as Record<string, unknown>).providers)
+  ) {
+    list = (payload as Record<string, unknown>).providers as unknown[];
+  }
+  if (!list) {
+    return null;
+  }
+  const providers = new Set<string>();
+  for (const item of list) {
+    if (typeof item === "string" && item.trim() !== "") {
+      providers.add(item.trim().toLowerCase());
+    } else if (typeof item === "object" && item !== null && !Array.isArray(item)) {
+      const rec = item as Record<string, unknown>;
+      const name = rec.id ?? rec.name ?? rec.provider;
+      if (typeof name === "string" && name.trim() !== "") {
+        providers.add(name.trim().toLowerCase());
+      }
+    }
+  }
+  return providers;
+}
+
+interface RecentRequestsStats {
+  bucketsAgo: number;
+  latestBucketCount: number;
+  totalRequests: number;
+  explicitTimestampMs: number | null;
+}
+
 interface RawAuthFile {
   authIndex: string | number;
   provider: string;
   rawLabel: string;
+  projectId: string | null;
   lastActiveAt: string | null;
   activeModel: string | null;
   isActiveHint: boolean;
+  recentRequests: RecentRequestsStats | null;
+}
+
+function extractProjectId(rec: Record<string, unknown>): string | null {
+  const pick = (obj: Record<string, unknown>): string | null => {
+    const raw =
+      obj.project_id ??
+      obj.projectId ??
+      obj.project ??
+      obj.gcp_project_id ??
+      obj.gcpProjectId;
+    return typeof raw === "string" && raw.trim() !== "" ? raw.trim() : null;
+  };
+  const direct = pick(rec);
+  if (direct) {
+    return direct;
+  }
+  for (const key of ["metadata", "attributes", "config", "extra", "oauth"]) {
+    const nested = rec[key];
+    if (typeof nested === "object" && nested !== null && !Array.isArray(nested)) {
+      const found = pick(nested as Record<string, unknown>);
+      if (found) {
+        return found;
+      }
+    }
+  }
+  return null;
+}
+
+function parseRecentRequests(raw: unknown): RecentRequestsStats | null {
+  if (!Array.isArray(raw) || raw.length === 0) {
+    return null;
+  }
+
+  let latestIdx = -1;
+  let latestCount = 0;
+  let totalRequests = 0;
+  let bestTsMs: number | null = null;
+
+  for (let i = 0; i < raw.length; i++) {
+    const el = raw[i];
+    if (typeof el === "number" || typeof el === "string") {
+      const count = toFiniteNumber(el);
+      if (count !== null && count > 0) {
+        totalRequests += count;
+        latestIdx = i;
+        latestCount = count;
+      }
+      continue;
+    }
+
+    if (typeof el === "object" && el !== null && !Array.isArray(el)) {
+      const obj = el as Record<string, unknown>;
+      const countVal = toFiniteNumber(
+        obj.count ?? obj.requests ?? obj.total ?? obj.value,
+      );
+      const effectiveCount = countVal !== null ? countVal : 1;
+      if (effectiveCount <= 0) {
+        continue;
+      }
+      totalRequests += effectiveCount;
+      const tsIso = toIsoDate(
+        obj.timestamp ?? obj.time ?? obj.at ?? obj.end ?? obj.start ?? obj.bucket_start,
+      );
+      const tsMs = tsIso ? Date.parse(tsIso) : null;
+      if (tsMs !== null && Number.isFinite(tsMs)) {
+        if (
+          bestTsMs === null ||
+          tsMs > bestTsMs ||
+          (tsMs === bestTsMs && effectiveCount > latestCount)
+        ) {
+          bestTsMs = tsMs;
+          latestIdx = i;
+          latestCount = effectiveCount;
+        }
+      } else {
+        latestIdx = i;
+        latestCount = effectiveCount;
+      }
+    }
+  }
+
+  if (latestIdx < 0 || totalRequests <= 0) {
+    return null;
+  }
+
+  return {
+    bucketsAgo: raw.length - 1 - latestIdx,
+    latestBucketCount: latestCount,
+    totalRequests,
+    explicitTimestampMs: bestTsMs,
+  };
+}
+
+function applyRecentRequestsWinner(authFiles: RawAuthFile[], nowMs: number): void {
+  let maxExplicitActiveMs = -Infinity;
+  for (const f of authFiles) {
+    if (f.lastActiveAt) {
+      const ts = Date.parse(f.lastActiveAt);
+      if (Number.isFinite(ts) && ts > maxExplicitActiveMs) {
+        maxExplicitActiveMs = ts;
+      }
+    }
+  }
+
+  let winner: RawAuthFile | null = null;
+  for (const f of authFiles) {
+    if (!f.recentRequests) {
+      continue;
+    }
+    if (!winner || !winner.recentRequests) {
+      winner = f;
+      continue;
+    }
+    const a = f.recentRequests;
+    const b = winner.recentRequests;
+
+    if (a.explicitTimestampMs !== null && b.explicitTimestampMs !== null) {
+      if (a.explicitTimestampMs !== b.explicitTimestampMs) {
+        if (a.explicitTimestampMs > b.explicitTimestampMs) {
+          winner = f;
+        }
+        continue;
+      }
+    } else if (a.bucketsAgo !== b.bucketsAgo) {
+      if (a.bucketsAgo < b.bucketsAgo) {
+        winner = f;
+      }
+      continue;
+    }
+
+    if (a.latestBucketCount !== b.latestBucketCount) {
+      if (a.latestBucketCount > b.latestBucketCount) {
+        winner = f;
+      }
+      continue;
+    }
+
+    if (a.totalRequests > b.totalRequests) {
+      winner = f;
+    }
+  }
+
+  if (!winner || !winner.recentRequests) {
+    return;
+  }
+
+  const winnerTsMs =
+    winner.recentRequests.explicitTimestampMs ??
+    nowMs - winner.recentRequests.bucketsAgo * TEN_MINUTES_MS;
+
+  if (maxExplicitActiveMs === -Infinity || winnerTsMs >= maxExplicitActiveMs) {
+    winner.isActiveHint = true;
+    if (!winner.lastActiveAt) {
+      winner.lastActiveAt = new Date(winnerTsMs).toISOString();
+    }
+  }
 }
 
 function extractActivityFromRecord(rec: Record<string, unknown>): {
   lastActiveAt: string | null;
   activeModel: string | null;
   isActiveHint: boolean;
+  recentRequests: RecentRequestsStats | null;
 } {
   const nestedCandidates = [
     rec.recent_activity,
@@ -162,6 +436,20 @@ function extractActivityFromRecord(rec: Record<string, unknown>): {
     }
   }
 
+  let recentRequests = parseRecentRequests(
+    rec.recent_requests ?? rec.recentRequests,
+  );
+  if (!recentRequests) {
+    for (const nested of nestedCandidates) {
+      recentRequests = parseRecentRequests(
+        nested.recent_requests ?? nested.recentRequests,
+      );
+      if (recentRequests) {
+        break;
+      }
+    }
+  }
+
   const isActiveHint =
     rec.is_active === true ||
     rec.isActive === true ||
@@ -171,7 +459,7 @@ function extractActivityFromRecord(rec: Record<string, unknown>): {
     rec.is_draining === true ||
     rec.isDraining === true;
 
-  return { lastActiveAt, activeModel, isActiveHint };
+  return { lastActiveAt, activeModel, isActiveHint, recentRequests };
 }
 
 function extractAuthFiles(payload: unknown): RawAuthFile[] | null {
@@ -214,12 +502,14 @@ function extractAuthFiles(payload: unknown): RawAuthFile[] | null {
         ? labelRaw.trim()
         : String(authIndexRaw);
 
+    const projectId = extractProjectId(rec);
     const activity = extractActivityFromRecord(rec);
 
     results.push({
       authIndex: authIndexRaw,
       provider,
       rawLabel,
+      projectId,
       ...activity,
     });
   }
@@ -243,13 +533,13 @@ export function classifyWindow(hints: {
 
   // 1. Explicit window label match
   for (const text of candidates) {
-    if (/(?:^|[^a-z0-9])(5h|5hr|5_hour|5-hour|five_hour|five-hour|session|burst)(?:[^a-z0-9]|$)/i.test(text)) {
+    if (/(?:^|[^a-z0-9])(5h|5hrs?|5_hours?|5-hours?|five_hours?|five-hours?|session|burst)(?:[^a-z0-9]|$)/i.test(text)) {
       return "5h";
     }
-    if (/(?:^|[^a-z0-9])(7d|7day|7-day|7_day|seven_day|seven-day|weekly|week)(?:[^a-z0-9]|$)/i.test(text)) {
+    if (/(?:^|[^a-z0-9])(7d|7days?|7-days?|7_days?|seven_days?|seven-days?|weekly|week)(?:[^a-z0-9]|$)/i.test(text)) {
       return "7d";
     }
-    if (/(?:^|[^a-z0-9])(monthly|month|30d|30-day|30_day)(?:[^a-z0-9]|$)/i.test(text)) {
+    if (/(?:^|[^a-z0-9])(monthly|month|30d|30days?|30-days?|30_days?)(?:[^a-z0-9]|$)/i.test(text)) {
       return "monthly";
     }
     if (/(?:^|[^a-z0-9])(credit|credits|balance|usd)(?:[^a-z0-9]|$)/i.test(text)) {
@@ -324,7 +614,7 @@ export function inferModelGroup(
     if (/claude|sonnet|opus|haiku|anthropic/.test(lower)) {
       return { id: "claude", name: "Claude" };
     }
-    if (/codex|gpt-|o1|o3|o4|openai|chatgpt/.test(lower)) {
+    if (/codex|gpt-|o1|o3|o4|openai|chatgpt|(?:^|[^a-z])gpt(?:[^a-z]|$)/.test(lower)) {
       return { id: "codex", name: "Codex" };
     }
     if (/deepseek/.test(lower)) {
@@ -389,13 +679,39 @@ function windowSeverityRank(win: string | null | undefined): number {
   }
 }
 
+function parseProtobufDurationSeconds(val: unknown): number | null {
+  if (typeof val === "number" && Number.isFinite(val)) {
+    return val;
+  }
+  if (typeof val === "string") {
+    const trimmed = val.trim();
+    const match = /^(\d+(?:\.\d+)?)s$/i.exec(trimmed);
+    if (match?.[1]) {
+      const parsed = Number(match[1]);
+      return Number.isFinite(parsed) ? parsed : null;
+    }
+    return toFiniteNumber(trimmed);
+  }
+  return null;
+}
+
 function extractBucketFromObject(
-  obj: Record<string, unknown>,
+  rawObj: Record<string, unknown>,
   fallbackId: string,
   nowMs: number,
   parentDisabled = false,
 ): QuotaBucket | null {
-  const disabled = parentDisabled || obj.disabled === true || obj.is_disabled === true || obj.isDisabled === true;
+  const obj =
+    rawObj.quotaInfo &&
+    typeof rawObj.quotaInfo === "object" &&
+    !Array.isArray(rawObj.quotaInfo)
+      ? { ...(rawObj.quotaInfo as Record<string, unknown>), ...rawObj }
+      : rawObj;
+  const disabled =
+    parentDisabled ||
+    obj.disabled === true ||
+    obj.is_disabled === true ||
+    obj.isDisabled === true;
   if (disabled) {
     return null;
   }
@@ -480,13 +796,17 @@ function extractBucketFromObject(
             ? obj.period.trim()
             : undefined;
 
-  const durationSeconds = toFiniteNumber(
-    obj.limit_window_seconds ??
-      obj.window_seconds ??
-      obj.windowSeconds ??
-      obj.duration_seconds ??
-      obj.durationSeconds,
-  );
+  const durationSeconds =
+    toFiniteNumber(
+      obj.limit_window_seconds ??
+        obj.window_seconds ??
+        obj.windowSeconds ??
+        obj.duration_seconds ??
+        obj.durationSeconds,
+    ) ??
+    parseProtobufDurationSeconds(
+      obj.windowDuration ?? obj.window_duration ?? obj.duration,
+    );
 
   const windowKind = classifyWindow({
     window: rawWindow,
@@ -655,6 +975,8 @@ export function parseQuotaPayload(
 
   const extractGroupHint = (obj: Record<string, unknown>): string | undefined => {
     const raw =
+      obj.displayName ??
+      obj.display_name ??
       obj.model_group ??
       obj.modelGroup ??
       obj.group ??
@@ -678,11 +1000,15 @@ export function parseQuotaPayload(
         continue;
       }
       const gName =
-        typeof gRec.name === "string" && gRec.name.trim() !== ""
-          ? gRec.name.trim()
-          : typeof gRec.id === "string" && gRec.id.trim() !== ""
-            ? gRec.id.trim()
-            : `group-${i + 1}`;
+        typeof gRec.displayName === "string" && gRec.displayName.trim() !== ""
+          ? gRec.displayName.trim()
+          : typeof gRec.display_name === "string" && gRec.display_name.trim() !== ""
+            ? gRec.display_name.trim()
+            : typeof gRec.name === "string" && gRec.name.trim() !== ""
+              ? gRec.name.trim()
+              : typeof gRec.id === "string" && gRec.id.trim() !== ""
+                ? gRec.id.trim()
+                : `group-${i + 1}`;
       const subBuckets = gRec.buckets ?? gRec.windows ?? gRec.quotas;
       if (Array.isArray(subBuckets)) {
         for (let j = 0; j < subBuckets.length; j++) {
@@ -919,6 +1245,149 @@ export function parseQuotaPayload(
   };
 }
 
+function extractHeaderValue(
+  headerObj: unknown,
+  headerName: string,
+): string | null {
+  if (typeof headerObj !== "object" || headerObj === null || Array.isArray(headerObj)) {
+    return null;
+  }
+  const target = headerName.toLowerCase();
+  for (const [k, v] of Object.entries(headerObj as Record<string, unknown>)) {
+    if (k.toLowerCase() !== target) {
+      continue;
+    }
+    if (typeof v === "string" && v.trim() !== "") {
+      return v.trim();
+    }
+    if (typeof v === "number" && Number.isFinite(v)) {
+      return String(v);
+    }
+    if (Array.isArray(v)) {
+      const first = v.find(
+        (item): item is string => typeof item === "string" && item.trim() !== "",
+      );
+      if (first) {
+        return first.trim();
+      }
+    }
+  }
+  return null;
+}
+
+function getRawGroupMergeKey(
+  groupRec: Record<string, unknown>,
+  fallbackIndex: number,
+): string {
+  const raw =
+    groupRec.displayName ??
+    groupRec.display_name ??
+    groupRec.name ??
+    groupRec.id;
+  if (typeof raw === "string" && raw.trim() !== "") {
+    return raw.trim().toLowerCase();
+  }
+  return `__idx_${fallbackIndex}`;
+}
+
+function groupHasBuckets(groupRec: Record<string, unknown>): boolean {
+  const list = groupRec.buckets ?? groupRec.windows ?? groupRec.quotas;
+  return Array.isArray(list) && list.length > 0;
+}
+
+export function mergeAntigravityPayloads(
+  primary: unknown,
+  fallback: unknown,
+): unknown {
+  const pObj =
+    typeof primary === "object" && primary !== null && !Array.isArray(primary)
+      ? (primary as Record<string, unknown>)
+      : null;
+  const fObj =
+    typeof fallback === "object" && fallback !== null && !Array.isArray(fallback)
+      ? (fallback as Record<string, unknown>)
+      : null;
+
+  if (!pObj) {
+    return fallback;
+  }
+  if (!fObj) {
+    return primary;
+  }
+
+  const merged: Record<string, unknown> = { ...fObj, ...pObj };
+
+  const pGroups = pObj.groups ?? pObj.model_groups ?? pObj.modelGroups;
+  const fGroups = fObj.groups ?? fObj.model_groups ?? fObj.modelGroups;
+  if (Array.isArray(pGroups) || Array.isArray(fGroups)) {
+    const byDisplayName = new Map<string, Record<string, unknown>>();
+    if (Array.isArray(pGroups)) {
+      for (let i = 0; i < pGroups.length; i++) {
+        const item = pGroups[i];
+        if (typeof item === "object" && item !== null && !Array.isArray(item)) {
+          const rec = item as Record<string, unknown>;
+          byDisplayName.set(getRawGroupMergeKey(rec, i), rec);
+        }
+      }
+    }
+    if (Array.isArray(fGroups)) {
+      for (let i = 0; i < fGroups.length; i++) {
+        const item = fGroups[i];
+        if (typeof item === "object" && item !== null && !Array.isArray(item)) {
+          const rec = item as Record<string, unknown>;
+          const key = getRawGroupMergeKey(rec, i + 1000);
+          const existing = byDisplayName.get(key);
+          if (!existing) {
+            byDisplayName.set(key, rec);
+          } else if (!groupHasBuckets(existing) && groupHasBuckets(rec)) {
+            byDisplayName.set(key, rec);
+          }
+        }
+      }
+    }
+    merged.groups = [...byDisplayName.values()];
+  }
+
+  if (
+    pObj.models &&
+    typeof pObj.models === "object" &&
+    !Array.isArray(pObj.models) &&
+    fObj.models &&
+    typeof fObj.models === "object" &&
+    !Array.isArray(fObj.models)
+  ) {
+    merged.models = {
+      ...(fObj.models as Record<string, unknown>),
+      ...(pObj.models as Record<string, unknown>),
+    };
+  }
+
+  return merged;
+}
+
+function hasCompleteAntigravityGroups(groups: ModelGroup[]): boolean {
+  let hasGemini = false;
+  let hasClaudeOrGpt = false;
+  for (const g of groups) {
+    if (g.id === "gemini") {
+      hasGemini = true;
+    } else if (g.id === "claude" || g.id === "codex") {
+      hasClaudeOrGpt = true;
+    }
+  }
+  return hasGemini && hasClaudeOrGpt;
+}
+
+type UnwrappedFetchOutcome =
+  | { kind: "ok"; payload: unknown }
+  | { kind: "halt"; error: SourceError }
+  | {
+      kind: "account_error";
+      account: InternalAccountQuota;
+      retryMs: number | null;
+      terminal: boolean;
+    };
+
 function isManagementAuthErrorBody(text: string): boolean {
   return /management.*(key|auth|secret)|invalid management|unauthorized management/i.test(
     text,
@@ -1120,8 +1589,12 @@ export class CliProxyApiSource implements QuotaSource {
       };
     }
 
+    // Non-destructively detect the most recently active account from local recent_requests buckets
+    applyRecentRequestsWinner(authFiles, ctx.now());
+
     // Step 2: Capability probe GET /v0/management/quota/providers
     let useApiCallFallback = false;
+    let quotaFetchProviders: Set<string> | null = null;
     try {
       const providersRes = await ctx.fetchImpl(
         `${this.baseUrl}/v0/management/quota/providers`,
@@ -1172,6 +1645,12 @@ export class CliProxyApiSource implements QuotaSource {
             ),
           ],
         };
+      } else if (providersRes.ok) {
+        const provPayload = await providersRes.json().catch(() => null);
+        const extracted = extractQuotaProviders(provPayload);
+        if (extracted !== null) {
+          quotaFetchProviders = extracted;
+        }
       }
     } catch {
       // If capability probe fails transiently, still try primary endpoint with fallback
@@ -1182,12 +1661,17 @@ export class CliProxyApiSource implements QuotaSource {
     const indexedFiles = authFiles.map((file) => {
       const count = providerCounters.get(file.provider) ?? 0;
       providerCounters.set(file.provider, count + 1);
-      return { file, providerIndex: count };
+      const routeDirectlyToApiCall =
+        useApiCallFallback ||
+        (quotaFetchProviders !== null &&
+          !quotaFetchProviders.has(file.provider) &&
+          BUILTIN_APICALL_PROVIDERS.has(file.provider));
+      return { file, providerIndex: count, routeDirectlyToApiCall };
     });
 
     const settled = await Promise.allSettled(
-      indexedFiles.map(({ file, providerIndex }) =>
-        this.fetchAccountQuota(ctx, file, providerIndex, useApiCallFallback),
+      indexedFiles.map(({ file, providerIndex, routeDirectlyToApiCall }) =>
+        this.fetchAccountQuota(ctx, file, providerIndex, routeDirectlyToApiCall),
       ),
     );
 
@@ -1243,84 +1727,21 @@ export class CliProxyApiSource implements QuotaSource {
     };
   }
 
-  private async fetchAccountQuota(
+  private async unwrapQuotaResponse(
     ctx: QuotaSourceContext,
+    res: Response,
+    accountId: string,
+    maskedLabel: string,
     file: RawAuthFile,
-    providerIndex: number,
-    initialFallback: boolean,
-  ): Promise<{
-    account: InternalAccountQuota | null;
-    haltInstanceError?: SourceError;
-    retryMs: number | null;
-  }> {
-    const accountId = `${this.id}:${file.provider}:${String(file.authIndex)}`;
-    const maskedLabel = maskLabel(file.rawLabel, file.provider, providerIndex);
-    const jsonHeaders = this.buildHeaders(true);
-
-    const callPrimary = async (): Promise<Response> =>
-      ctx.fetchImpl(`${this.baseUrl}/v0/management/quota/fetch`, {
-        method: "POST",
-        headers: jsonHeaders,
-        body: JSON.stringify({ auth_index: file.authIndex }),
-        signal: AbortSignal.timeout(ctx.timeoutMs),
-      });
-
-    const callFallback = async (): Promise<Response> =>
-      ctx.fetchImpl(`${this.baseUrl}/v0/management/api-call`, {
-        method: "POST",
-        headers: jsonHeaders,
-        body: JSON.stringify({
-          auth_index: file.authIndex,
-          method: "GET",
-          url: getFallbackQuotaUrl(file.provider),
-        }),
-        signal: AbortSignal.timeout(ctx.timeoutMs),
-      });
-
-    let res: Response;
-    try {
-      if (initialFallback) {
-        res = await callFallback();
-      } else {
-        res = await callPrimary();
-        if (res.status === 404 || res.status === 501) {
-          res = await callFallback();
-        }
-      }
-    } catch (err) {
-      const code = isAbortTimeout(err) ? "TIMEOUT" : "UNREACHABLE";
-      const detail = err instanceof Error ? err.message : String(err);
-      return {
-        retryMs: null,
-        account: {
-          id: accountId,
-          sourceId: this.id,
-          sourceKind: this.kind,
-          provider: file.provider,
-          label: maskedLabel,
-          rawLabel: file.rawLabel,
-          status: "ERR",
-          remainingPct: null,
-          resetAt: null,
-          buckets: [],
-          error: this.makeError(
-            ctx,
-            code,
-            `Account quota request failed: ${detail}`,
-          ),
-        },
-      };
-    }
-
+  ): Promise<UnwrappedFetchOutcome> {
     const rawText = await res.text().catch(() => "");
 
     // Isolate management-level 401/403 vs per-account 401/403/426
     if (res.status === 401 || res.status === 403) {
       if (isManagementAuthErrorBody(rawText)) {
         return {
-          retryMs: null,
-          account: null,
-          haltInstanceError: this.makeError(
+          kind: "halt",
+          error: this.makeError(
             ctx,
             "AUTH_FAILED",
             `CLIProxyAPI management authentication rejected (HTTP ${res.status})`,
@@ -1329,7 +1750,9 @@ export class CliProxyApiSource implements QuotaSource {
         };
       }
       return {
+        kind: "account_error",
         retryMs: null,
+        terminal: true,
         account: {
           id: accountId,
           sourceId: this.id,
@@ -1353,7 +1776,9 @@ export class CliProxyApiSource implements QuotaSource {
 
     if (res.status === 426) {
       return {
+        kind: "account_error",
         retryMs: null,
+        terminal: true,
         account: {
           id: accountId,
           sourceId: this.id,
@@ -1383,7 +1808,9 @@ export class CliProxyApiSource implements QuotaSource {
       );
       const retryAfterAt = new Date(retryMs).toISOString();
       return {
+        kind: "account_error",
         retryMs,
+        terminal: true,
         account: {
           id: accountId,
           sourceId: this.id,
@@ -1407,7 +1834,9 @@ export class CliProxyApiSource implements QuotaSource {
 
     if (!res.ok) {
       return {
+        kind: "account_error",
         retryMs: null,
+        terminal: false,
         account: {
           id: accountId,
           sourceId: this.id,
@@ -1434,7 +1863,9 @@ export class CliProxyApiSource implements QuotaSource {
       parsed = JSON.parse(rawText);
     } catch {
       return {
+        kind: "account_error",
         retryMs: null,
+        terminal: false,
         account: {
           id: accountId,
           sourceId: this.id,
@@ -1464,7 +1895,9 @@ export class CliProxyApiSource implements QuotaSource {
 
       if (upstreamStatus === 401 || upstreamStatus === 403 || upstreamStatus === 426) {
         return {
+          kind: "account_error",
           retryMs: null,
+          terminal: true,
           account: {
             id: accountId,
             sourceId: this.id,
@@ -1490,7 +1923,7 @@ export class CliProxyApiSource implements QuotaSource {
         const retryHeader =
           typeof rec.retry_after === "string" || typeof rec.retry_after === "number"
             ? String(rec.retry_after)
-            : null;
+            : (extractHeaderValue(rec.header ?? rec.headers, "retry-after") ?? null);
         const retryMs = resolveRateLimitRetryMs(
           retryHeader,
           ctx.now(),
@@ -1498,7 +1931,9 @@ export class CliProxyApiSource implements QuotaSource {
         );
         const retryAfterAt = new Date(retryMs).toISOString();
         return {
+          kind: "account_error",
           retryMs,
+          terminal: true,
           account: {
             id: accountId,
             sourceId: this.id,
@@ -1522,7 +1957,9 @@ export class CliProxyApiSource implements QuotaSource {
 
       if (upstreamStatus !== null && upstreamStatus >= 400) {
         return {
+          kind: "account_error",
           retryMs: null,
+          terminal: false,
           account: {
             id: accountId,
             sourceId: this.id,
@@ -1544,13 +1981,15 @@ export class CliProxyApiSource implements QuotaSource {
         };
       }
 
-      // Unwrap api-call { status_code: 200, body: "..." } or { data: { ... } }
+      // Unwrap api-call { status_code: 200, body: "..." } or { body: { ... } } or { data: { ... } }
       if (typeof rec.body === "string") {
         try {
           parsed = JSON.parse(rec.body);
         } catch {
           return {
+            kind: "account_error",
             retryMs: null,
+            terminal: false,
             account: {
               id: accountId,
               sourceId: this.id,
@@ -1571,12 +2010,239 @@ export class CliProxyApiSource implements QuotaSource {
           };
         }
       } else if (
+        rec.body &&
+        typeof rec.body === "object" &&
+        !Array.isArray(rec.body)
+      ) {
+        parsed = rec.body;
+      } else if (
         rec.data &&
         typeof rec.data === "object" &&
         !Array.isArray(rec.data)
       ) {
         parsed = rec.data;
       }
+    }
+
+    return { kind: "ok", payload: parsed };
+  }
+
+  private async executeApiCall(
+    ctx: QuotaSourceContext,
+    jsonHeaders: Record<string, string>,
+    payload: Record<string, unknown>,
+    accountId: string,
+    maskedLabel: string,
+    file: RawAuthFile,
+  ): Promise<UnwrappedFetchOutcome> {
+    let res: Response;
+    try {
+      res = await ctx.fetchImpl(`${this.baseUrl}/v0/management/api-call`, {
+        method: "POST",
+        headers: jsonHeaders,
+        body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(ctx.timeoutMs),
+      });
+    } catch (err) {
+      const code = isAbortTimeout(err) ? "TIMEOUT" : "UNREACHABLE";
+      const detail = err instanceof Error ? err.message : String(err);
+      return {
+        kind: "account_error",
+        retryMs: null,
+        terminal: false,
+        account: {
+          id: accountId,
+          sourceId: this.id,
+          sourceKind: this.kind,
+          provider: file.provider,
+          label: maskedLabel,
+          rawLabel: file.rawLabel,
+          status: "ERR",
+          remainingPct: null,
+          resetAt: null,
+          buckets: [],
+          error: this.makeError(
+            ctx,
+            code,
+            `Account quota request failed: ${detail}`,
+          ),
+        },
+      };
+    }
+
+    return this.unwrapQuotaResponse(ctx, res, accountId, maskedLabel, file);
+  }
+
+  private async fetchAntigravityViaApiCall(
+    ctx: QuotaSourceContext,
+    jsonHeaders: Record<string, string>,
+    accountId: string,
+    maskedLabel: string,
+    file: RawAuthFile,
+  ): Promise<UnwrappedFetchOutcome> {
+    // Query production FIRST
+    const prodOutcome = await this.executeApiCall(
+      ctx,
+      jsonHeaders,
+      buildAntigravityApiCallPayload(
+        file.authIndex,
+        ANTIGRAVITY_PROD_QUOTA_URL,
+        file.projectId,
+      ),
+      accountId,
+      maskedLabel,
+      file,
+    );
+
+    if (prodOutcome.kind === "halt") {
+      return prodOutcome;
+    }
+    if (prodOutcome.kind === "account_error" && prodOutcome.terminal) {
+      return prodOutcome;
+    }
+
+    if (prodOutcome.kind === "ok") {
+      const prodParsed = parseQuotaPayload(prodOutcome.payload, {
+        provider: file.provider,
+        nowMs: ctx.now(),
+        warnThresholdPct: ctx.warnThresholdPct,
+      });
+      if (hasCompleteAntigravityGroups(prodParsed.groups)) {
+        return prodOutcome;
+      }
+    }
+
+    // Fallback to daily endpoint when prod failed or returned incomplete groups
+    const dailyOutcome = await this.executeApiCall(
+      ctx,
+      jsonHeaders,
+      buildAntigravityApiCallPayload(
+        file.authIndex,
+        ANTIGRAVITY_DAILY_QUOTA_URL,
+        file.projectId,
+      ),
+      accountId,
+      maskedLabel,
+      file,
+    );
+
+    if (dailyOutcome.kind === "halt") {
+      return dailyOutcome;
+    }
+
+    if (prodOutcome.kind === "ok" && dailyOutcome.kind === "ok") {
+      return {
+        kind: "ok",
+        payload: mergeAntigravityPayloads(prodOutcome.payload, dailyOutcome.payload),
+      };
+    }
+    if (prodOutcome.kind === "ok") {
+      return prodOutcome;
+    }
+    if (dailyOutcome.kind === "ok") {
+      return dailyOutcome;
+    }
+    if (dailyOutcome.kind === "account_error" && dailyOutcome.terminal) {
+      return dailyOutcome;
+    }
+    return prodOutcome;
+  }
+
+  private async fetchAccountQuota(
+    ctx: QuotaSourceContext,
+    file: RawAuthFile,
+    providerIndex: number,
+    initialFallback: boolean,
+  ): Promise<{
+    account: InternalAccountQuota | null;
+    haltInstanceError?: SourceError;
+    retryMs: number | null;
+  }> {
+    const accountId = `${this.id}:${file.provider}:${String(file.authIndex)}`;
+    const maskedLabel = maskLabel(file.rawLabel, file.provider, providerIndex);
+    const jsonHeaders = this.buildHeaders(true);
+
+    const runApiCallPath = (): Promise<UnwrappedFetchOutcome> =>
+      file.provider === "antigravity"
+        ? this.fetchAntigravityViaApiCall(
+            ctx,
+            jsonHeaders,
+            accountId,
+            maskedLabel,
+            file,
+          )
+        : this.executeApiCall(
+            ctx,
+            jsonHeaders,
+            buildFallbackApiCallPayload(file),
+            accountId,
+            maskedLabel,
+            file,
+          );
+
+    let outcome: UnwrappedFetchOutcome;
+    if (initialFallback) {
+      outcome = await runApiCallPath();
+    } else {
+      let primaryRes: Response;
+      try {
+        primaryRes = await ctx.fetchImpl(`${this.baseUrl}/v0/management/quota/fetch`, {
+          method: "POST",
+          headers: jsonHeaders,
+          body: JSON.stringify({ auth_index: file.authIndex }),
+          signal: AbortSignal.timeout(ctx.timeoutMs),
+        });
+      } catch (err) {
+        const code = isAbortTimeout(err) ? "TIMEOUT" : "UNREACHABLE";
+        const detail = err instanceof Error ? err.message : String(err);
+        return {
+          retryMs: null,
+          account: {
+            id: accountId,
+            sourceId: this.id,
+            sourceKind: this.kind,
+            provider: file.provider,
+            label: maskedLabel,
+            rawLabel: file.rawLabel,
+            status: "ERR",
+            remainingPct: null,
+            resetAt: null,
+            buckets: [],
+            error: this.makeError(
+              ctx,
+              code,
+              `Account quota request failed: ${detail}`,
+            ),
+          },
+        };
+      }
+
+      if (primaryRes.status === 404 || primaryRes.status === 501) {
+        outcome = await runApiCallPath();
+      } else {
+        outcome = await this.unwrapQuotaResponse(
+          ctx,
+          primaryRes,
+          accountId,
+          maskedLabel,
+          file,
+        );
+      }
+    }
+
+    if (outcome.kind === "halt") {
+      return {
+        retryMs: null,
+        account: null,
+        haltInstanceError: outcome.error,
+      };
+    }
+
+    if (outcome.kind === "account_error") {
+      return {
+        retryMs: outcome.retryMs,
+        account: outcome.account,
+      };
     }
 
     const {
@@ -1586,7 +2252,7 @@ export class CliProxyApiSource implements QuotaSource {
       effectiveRemainingPct,
       bottleneckWindow,
       resetAt,
-    } = parseQuotaPayload(parsed, {
+    } = parseQuotaPayload(outcome.payload, {
       provider: file.provider,
       nowMs: ctx.now(),
       warnThresholdPct: ctx.warnThresholdPct,

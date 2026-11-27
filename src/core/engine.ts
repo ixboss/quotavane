@@ -918,6 +918,7 @@ export async function getQuotaSnapshot(
           redact,
           timeoutMs: src.isLocal ? LOCAL_TIMEOUT_MS : EXTERNAL_TIMEOUT_MS,
           warnThresholdPct: config.warnThresholdPct,
+          cooldownSeconds: config.cooldownSeconds,
           now,
           fetchImpl,
         }),

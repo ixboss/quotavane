@@ -167,6 +167,7 @@ export interface QuotaSourceContext {
   redact: (text: string) => string;
   timeoutMs: number;
   warnThresholdPct: number;
+  cooldownSeconds?: number;
   now: () => number;
   fetchImpl: typeof fetch;
 }

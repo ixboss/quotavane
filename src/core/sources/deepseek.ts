@@ -1,4 +1,4 @@
-import { parseRetryAfter } from "../cache.js";
+import { resolveRateLimitRetryMs } from "../cache.js";
 import { maskLabel } from "../config.js";
 import {
   DEFAULT_DEEPSEEK_URL,
@@ -132,8 +132,12 @@ export class DeepSeekSource implements QuotaSource {
     }
 
     if (res.status === 429) {
-      const retryMs = parseRetryAfter(res.headers.get("retry-after"), ctx.now());
-      const retryAfterAt = retryMs ? new Date(retryMs).toISOString() : null;
+      const retryMs = resolveRateLimitRetryMs(
+        res.headers.get("retry-after"),
+        ctx.now(),
+        ctx.cooldownSeconds,
+      );
+      const retryAfterAt = new Date(retryMs).toISOString();
       return {
         sourceId: this.id,
         sourceKind: this.kind,

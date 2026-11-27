@@ -220,6 +220,24 @@ export function parseRetryAfter(
   return null;
 }
 
+export function resolveRateLimitRetryMs(
+  headerValue: string | null | undefined,
+  nowMs: number,
+  cooldownSeconds?: number,
+): number {
+  const parsed = parseRetryAfter(headerValue, nowMs);
+  if (parsed !== null && parsed > nowMs) {
+    return parsed;
+  }
+  const cooldownMs =
+    typeof cooldownSeconds === "number" &&
+    Number.isFinite(cooldownSeconds) &&
+    cooldownSeconds > 0
+      ? Math.floor(cooldownSeconds) * 1000
+      : 0;
+  return nowMs + Math.max(MIN_COOLDOWN_SECONDS * 1000, cooldownMs);
+}
+
 export function isProcessAlive(pid: number): boolean {
   if (!Number.isInteger(pid) || pid <= 0) {
     return false;
@@ -347,14 +365,53 @@ export async function acquireLock(
       }
 
       const info = inspectLockFile(lockPath, now(), staleMs);
-      if (info.exists && (info.deadPid || info.stale)) {
-        try {
-          fs.unlinkSync(lockPath);
-          reclaimedStale = true;
-        } catch {
-          // Another process reclaimed it concurrently
+      if (!info.exists) {
+        if (Date.now() - startRealMs >= waitTimeoutMs) {
+          return null;
         }
         continue;
+      }
+      if (info.deadPid || info.stale) {
+        const reclaimToken = crypto.randomBytes(6).toString("hex");
+        const reclaimPath = `${lockPath}.reclaim.${reclaimToken}`;
+        let renamed = false;
+        try {
+          fs.renameSync(lockPath, reclaimPath);
+          renamed = true;
+        } catch {
+          // Another process reclaimed or removed it concurrently
+        }
+
+        if (!renamed) {
+          continue;
+        }
+
+        const verified = inspectLockFile(reclaimPath, now(), staleMs);
+        if (!verified.exists || verified.deadPid || verified.stale) {
+          try {
+            fs.unlinkSync(reclaimPath);
+          } catch {
+            // Already removed
+          }
+          reclaimedStale = true;
+          continue;
+        }
+
+        // Race: a live holder replaced lockPath before renameSync; restore safely
+        try {
+          fs.linkSync(reclaimPath, lockPath);
+          fs.unlinkSync(reclaimPath);
+        } catch {
+          try {
+            if (!fs.existsSync(lockPath)) {
+              fs.renameSync(reclaimPath, lockPath);
+            } else {
+              fs.unlinkSync(reclaimPath);
+            }
+          } catch {
+            // Best-effort cleanup
+          }
+        }
       }
 
       if (Date.now() - startRealMs >= waitTimeoutMs) {

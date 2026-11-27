@@ -180,7 +180,12 @@ function parseRawConfigFile(filePath: string): Partial<QvaneConfig> | null {
     return null;
   }
   const raw = fs.readFileSync(filePath, "utf8");
-  const parsed: unknown = JSON.parse(raw);
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new Error("Config file is not valid JSON");
+  }
   if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
     throw new Error("Config file must contain a JSON object");
   }

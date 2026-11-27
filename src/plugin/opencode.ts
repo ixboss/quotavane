@@ -1,4 +1,10 @@
 import { renderAll, renderDefault } from "../cli/render.js";
+import {
+  collectSecrets,
+  createDefaultConfig,
+  createSecretRedactor,
+  loadConfig,
+} from "../core/config.js";
 import { getQuotaSnapshot, type EngineOptions } from "../core/engine.js";
 import { inferModelGroup } from "../core/sources/cliproxyapi.js";
 import type { ActiveUsage, HealthLevel, QuotaSnapshot } from "../core/types.js";
@@ -184,29 +190,38 @@ async function emitEphemeralOutput(
 ): Promise<void> {
   // Hard guarantee: render strictly through ephemeral TUI surfaces (dialog/toast)
   // and NEVER invoke session.prompt or session.hook("context", ...).
-  if (payload.preferDialog && typeof ctx.ui?.dialog?.alert === "function") {
-    await ctx.ui.dialog.alert({
-      title: payload.title,
-      message: payload.message,
-    });
-    return;
-  }
+  // Fail-safe: a throwing toast/dialog must never crash OpenCode.
+  try {
+    if (payload.preferDialog && typeof ctx.ui?.dialog?.alert === "function") {
+      try {
+        await ctx.ui.dialog.alert({
+          title: payload.title,
+          message: payload.message,
+        });
+        return;
+      } catch {
+        // Fall through to toast if dialog alert throws
+      }
+    }
 
-  if (typeof ctx.ui?.toast?.show === "function") {
-    ctx.ui.toast.show({
-      title: payload.title,
-      message: payload.message,
-      variant: payload.variant,
-      duration: payload.preferDialog ? 10_000 : 8_000,
-    });
-    return;
-  }
+    if (typeof ctx.ui?.toast?.show === "function") {
+      await ctx.ui.toast.show({
+        title: payload.title,
+        message: payload.message,
+        variant: payload.variant,
+        duration: payload.preferDialog ? 10_000 : 8_000,
+      });
+      return;
+    }
 
-  if (typeof ctx.ui?.dialog?.alert === "function") {
-    await ctx.ui.dialog.alert({
-      title: payload.title,
-      message: payload.message,
-    });
+    if (typeof ctx.ui?.dialog?.alert === "function") {
+      await ctx.ui.dialog.alert({
+        title: payload.title,
+        message: payload.message,
+      });
+    }
+  } catch {
+    // Swallow TUI rendering errors so OpenCode never crashes
   }
 }
 
@@ -363,7 +378,20 @@ export function createQuotaVanePlugin(
             preferDialog: parsed.all || parsed.reveal,
           });
         } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err);
+          const env = overrides?.engineOptions?.env ?? process.env;
+          let cfg = overrides?.engineOptions?.config;
+          if (!cfg) {
+            try {
+              cfg = loadConfig({
+                configFile: overrides?.engineOptions?.configFile,
+                env,
+              });
+            } catch {
+              cfg = createDefaultConfig();
+            }
+          }
+          const redact = createSecretRedactor(collectSecrets(cfg, env));
+          const msg = redact(err instanceof Error ? err.message : String(err));
           await emitEphemeralOutput(ctx, {
             title: "QuotaVane Error",
             message: msg,

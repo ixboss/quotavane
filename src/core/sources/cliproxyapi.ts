@@ -1,4 +1,4 @@
-import { hashManagementKey, parseRetryAfter } from "../cache.js";
+import { hashManagementKey, resolveRateLimitRetryMs } from "../cache.js";
 import { maskLabel } from "../config.js";
 import type {
   AccountStatus,
@@ -1048,11 +1048,12 @@ export class CliProxyApiSource implements QuotaSource {
     }
 
     if (authFilesRes.status === 429) {
-      const retryMs = parseRetryAfter(
+      const retryMs = resolveRateLimitRetryMs(
         authFilesRes.headers.get("retry-after"),
         ctx.now(),
+        ctx.cooldownSeconds,
       );
-      const retryAfterAt = retryMs ? new Date(retryMs).toISOString() : null;
+      const retryAfterAt = new Date(retryMs).toISOString();
       return {
         sourceId: this.id,
         sourceKind: this.kind,
@@ -1151,11 +1152,12 @@ export class CliProxyApiSource implements QuotaSource {
           ],
         };
       } else if (providersRes.status === 429) {
-        const retryMs = parseRetryAfter(
+        const retryMs = resolveRateLimitRetryMs(
           providersRes.headers.get("retry-after"),
           ctx.now(),
+          ctx.cooldownSeconds,
         );
-        const retryAfterAt = retryMs ? new Date(retryMs).toISOString() : null;
+        const retryAfterAt = new Date(retryMs).toISOString();
         return {
           sourceId: this.id,
           sourceKind: this.kind,
@@ -1374,8 +1376,12 @@ export class CliProxyApiSource implements QuotaSource {
     }
 
     if (res.status === 429) {
-      const retryMs = parseRetryAfter(res.headers.get("retry-after"), ctx.now());
-      const retryAfterAt = retryMs ? new Date(retryMs).toISOString() : null;
+      const retryMs = resolveRateLimitRetryMs(
+        res.headers.get("retry-after"),
+        ctx.now(),
+        ctx.cooldownSeconds,
+      );
+      const retryAfterAt = new Date(retryMs).toISOString();
       return {
         retryMs,
         account: {
@@ -1485,8 +1491,12 @@ export class CliProxyApiSource implements QuotaSource {
           typeof rec.retry_after === "string" || typeof rec.retry_after === "number"
             ? String(rec.retry_after)
             : null;
-        const retryMs = parseRetryAfter(retryHeader, ctx.now());
-        const retryAfterAt = retryMs ? new Date(retryMs).toISOString() : null;
+        const retryMs = resolveRateLimitRetryMs(
+          retryHeader,
+          ctx.now(),
+          ctx.cooldownSeconds,
+        );
+        const retryAfterAt = new Date(retryMs).toISOString();
         return {
           retryMs,
           account: {

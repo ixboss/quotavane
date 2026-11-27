@@ -592,7 +592,7 @@ describe("Wave 6 live-audit fixes (PRD v1.3)", () => {
     assert.ok(html.includes("#131419"), "OLED card #131419 required");
     assert.ok(html.includes("tabular-nums"), "tabular-nums required");
     assert.ok(html.includes(".bar7{height:6px"), "6px weekly horizontal bar required");
-    assert.ok(html.includes(".bar5{height:4px"), "4px 5h horizontal bar required");
+    assert.ok(html.includes(".bar5{height:3.5px"), "slim 3.5px 5h horizontal bar required");
     assert.ok(html.includes("#10B981") && html.includes("#F59E0B") && html.includes("#EF4444"));
     assert.ok(html.includes("#22D3EE"), "Cyan LIVE pill required");
     assert.ok(html.includes("route-pill"), "Routing pill required");

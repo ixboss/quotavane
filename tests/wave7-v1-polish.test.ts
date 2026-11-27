@@ -551,7 +551,7 @@ describe("Wave 7 v1.0.0 Flagship Polish", () => {
 
     // 2-pill macro KPI strip
     assert.ok(html.includes("Gemini Pool"), "Missing Gemini Pool macro KPI label");
-    assert.ok(html.includes("Claude & GPT Pool"), "Missing Claude & GPT Pool macro KPI label");
+    assert.ok(html.includes("Claude & GPT"), "Missing Claude & GPT macro KPI label");
 
     // Quick filter pills (All | Recent | Low/Dead)
     assert.ok(html.includes('data-f="all"') && html.includes(">All<"));
@@ -561,9 +561,9 @@ describe("Wave 7 v1.0.0 Flagship Polish", () => {
     // One-tap Copy button copying shortText
     assert.ok(html.includes('id="copy-btn"') && html.includes("shortText"));
 
-    // Smooth CSS transitions on 6px Weekly / 4px 5h horizontal bars
+    // Smooth CSS transitions on 6px Weekly / slim 3.5px 5h horizontal bars
     assert.ok(html.includes(".bar7{height:6px"));
-    assert.ok(html.includes(".bar5{height:4px"));
+    assert.ok(html.includes(".bar5{height:3.5px"));
     assert.ok(html.includes("transition:width"));
 
     // Logical OK · LOW vs DEAD badges

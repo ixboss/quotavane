@@ -326,23 +326,31 @@ describe("Wave 8 (V1.0.1 Mini-PWA & Live In-Flight Polish)", () => {
     assert.ok(rawBytes < 15 * 1024, `Mini-PWA raw HTML exceeded 15 KB: ${rawBytes} B`);
     assert.ok(gzipBytes < 15 * 1024, `Mini-PWA gzip HTML exceeded 15 KB: ${gzipBytes} B`);
 
-    // Dynamic Island top clearance
-    assert.ok(html.includes("calc(env(safe-area-inset-top) + 12px)"));
+    // Dynamic Island top clearance + nowrap topbar buttons
+    assert.ok(html.includes("calc(env(safe-area-inset-top) + 10px)"));
     assert.ok(html.includes("env(safe-area-inset-bottom)"));
+    assert.ok(html.includes("white-space:nowrap"));
+
+    // Static KPI strip directly below topbar and ABOVE Multi-Stream LIVE panel (zero layout shift)
+    assert.ok(html.indexOf('id="macro"') < html.indexOf('id="lv"'));
+    assert.ok(html.indexOf('id="lv"') < html.indexOf('id="fl"'));
 
     // Auto-refresh hooks (DOMContentLoaded + visibilitychange)
     assert.ok(html.includes("DOMContentLoaded"));
     assert.ok(html.includes("visibilitychange"));
     assert.ok(html.includes('visibilityState==="visible"'));
 
-    // Visual spinner + Updated timestamp + Ready / Wait cooldown countdown
+    // Visual spinner + Updated timestamp + Refresh button Wait countdown (no duplicate meta countdown)
     assert.ok(html.includes("@keyframes sp"));
     assert.ok(html.includes("Updated "));
-    assert.ok(html.includes('"Ready"') && html.includes('"Wait "'));
+    assert.ok(html.includes('"Wait "'));
+    assert.ok(!html.includes('id="ct"'));
 
-    // Honest RECENT badge + true LIVE banner + local /api/live.json 3s polling
+    // Honest RECENT badge + Multi-Stream LIVE panel (single dot, Likely/Pool right label, chips, /api/live.json)
     assert.ok(html.includes("RECENT (") && html.includes("RECENT 10m"));
-    assert.ok(html.includes("● LIVE · "));
+    assert.ok(html.includes('"LIVE · "') && html.includes("STREAM"));
+    assert.ok(!html.includes("● LIVE"), "Must use single pulsing dot (no duplicate ● glyph)");
+    assert.ok(html.includes('"Likely: "') && html.includes('"Pool: "'));
     assert.ok(html.includes("/api/live.json"));
 
     // localStorage persistence + Lock / Sign Out + zero SW + zero CDNs

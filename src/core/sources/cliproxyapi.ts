@@ -97,7 +97,7 @@ function getFallbackQuotaUrl(provider: string): string {
     case "anthropic":
       return "https://api.anthropic.com/api/oauth/usage";
     case "antigravity":
-      return ANTIGRAVITY_PROD_QUOTA_URL;
+      return ANTIGRAVITY_DAILY_QUOTA_URL;
     case "gemini":
     case "google":
       return "https://cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels";
@@ -129,7 +129,7 @@ function buildFallbackApiCallPayload(file: RawAuthFile): Record<string, unknown>
     case "antigravity":
       return buildAntigravityApiCallPayload(
         file.authIndex,
-        ANTIGRAVITY_PROD_QUOTA_URL,
+        ANTIGRAVITY_DAILY_QUOTA_URL,
         file.projectId,
       );
     case "codex":
@@ -2384,39 +2384,7 @@ export class CliProxyApiSource implements QuotaSource {
     maskedLabel: string,
     file: RawAuthFile,
   ): Promise<UnwrappedFetchOutcome> {
-    // Query production FIRST
-    const prodOutcome = await this.executeApiCall(
-      ctx,
-      jsonHeaders,
-      buildAntigravityApiCallPayload(
-        file.authIndex,
-        ANTIGRAVITY_PROD_QUOTA_URL,
-        file.projectId,
-      ),
-      accountId,
-      maskedLabel,
-      file,
-    );
-
-    if (prodOutcome.kind === "halt") {
-      return prodOutcome;
-    }
-    if (prodOutcome.kind === "account_error" && prodOutcome.terminal) {
-      return prodOutcome;
-    }
-
-    if (prodOutcome.kind === "ok") {
-      const prodParsed = parseQuotaPayload(prodOutcome.payload, {
-        provider: file.provider,
-        nowMs: ctx.now(),
-        warnThresholdPct: ctx.warnThresholdPct,
-      });
-      if (hasCompleteAntigravityGroups(prodParsed.groups)) {
-        return prodOutcome;
-      }
-    }
-
-    // Fallback to daily endpoint when prod failed or returned incomplete groups
+    // Query daily-cloudcode-pa FIRST (returns real metered quota; cloudcode-pa returns 1.0 placeholders)
     const dailyOutcome = await this.executeApiCall(
       ctx,
       jsonHeaders,
@@ -2433,23 +2401,56 @@ export class CliProxyApiSource implements QuotaSource {
     if (dailyOutcome.kind === "halt") {
       return dailyOutcome;
     }
+    if (dailyOutcome.kind === "account_error" && dailyOutcome.terminal) {
+      return dailyOutcome;
+    }
 
-    if (prodOutcome.kind === "ok" && dailyOutcome.kind === "ok") {
+    if (dailyOutcome.kind === "ok") {
+      const dailyParsed = parseQuotaPayload(dailyOutcome.payload, {
+        provider: file.provider,
+        nowMs: ctx.now(),
+        warnThresholdPct: ctx.warnThresholdPct,
+      });
+      if (hasCompleteAntigravityGroups(dailyParsed.groups)) {
+        return dailyOutcome;
+      }
+    }
+
+    // Fallback to cloudcode-pa ONLY when daily failed or omitted a group (e.g. missing Gemini)
+    const prodOutcome = await this.executeApiCall(
+      ctx,
+      jsonHeaders,
+      buildAntigravityApiCallPayload(
+        file.authIndex,
+        ANTIGRAVITY_PROD_QUOTA_URL,
+        file.projectId,
+      ),
+      accountId,
+      maskedLabel,
+      file,
+    );
+
+    if (prodOutcome.kind === "halt") {
+      return prodOutcome;
+    }
+
+    if (dailyOutcome.kind === "ok" && prodOutcome.kind === "ok") {
+      // daily ALWAYS takes precedence so cloudcode-pa 1.0 placeholders never overwrite real readings
       return {
         kind: "ok",
-        payload: mergeAntigravityPayloads(prodOutcome.payload, dailyOutcome.payload),
+        payload: mergeAntigravityPayloads(dailyOutcome.payload, prodOutcome.payload),
       };
-    }
-    if (prodOutcome.kind === "ok") {
-      return prodOutcome;
     }
     if (dailyOutcome.kind === "ok") {
       return dailyOutcome;
     }
-    if (dailyOutcome.kind === "account_error" && dailyOutcome.terminal) {
-      return dailyOutcome;
+    if (prodOutcome.kind === "ok") {
+      return prodOutcome;
     }
-    return prodOutcome;
+    if (prodOutcome.kind === "account_error" && prodOutcome.terminal) {
+      return prodOutcome;
+    }
+    return dailyOutcome;
   }
 
   private async fetchAccountQuota(

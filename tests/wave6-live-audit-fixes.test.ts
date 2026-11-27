@@ -50,12 +50,13 @@ async function readBody(req: http.IncomingMessage): Promise<string> {
 }
 
 describe("Wave 6 live-audit fixes (PRD v1.3)", () => {
-  it("(a) sends verified Hub 2.23+ User-Agent, merges prod + daily by displayName, and renders BOTH Gemini Models and Claude & GPT per account", async () => {
+  it("(a) queries daily-cloudcode-pa FIRST with Hub 2.23+ UA, preserves real daily fractions over cloudcode-pa 1.0 placeholders, and renders BOTH Gemini Models and Claude & GPT per account", async () => {
     const tmp = makeTempDir("qvane-w6-dual-");
     const nowMs = Date.parse("2026-11-27T18:00:00.000Z");
     const reset5h = new Date(nowMs + 4 * 3600 * 1000 + 59 * 60 * 1000).toISOString();
     const reset7dGemini = new Date(nowMs + (5 * 24 + 16) * 3600 * 1000).toISOString();
     const reset7dClaude = new Date(nowMs + (5 * 24 + 17) * 3600 * 1000).toISOString();
+    const fakePlaceholderReset = new Date(nowMs + 7 * 24 * 3600 * 1000).toISOString();
 
     const apiCalls: Array<{ url: string; header?: Record<string, string> }> = [];
     const seenPaths: string[] = [];
@@ -90,8 +91,8 @@ describe("Wave 6 live-audit fixes (PRD v1.3)", () => {
         };
         apiCalls.push(body);
 
-        // Prod returns only Claude and GPT models -> triggers daily fallback to merge Gemini Models
-        if (body.url.startsWith("https://cloudcode-pa.googleapis.com/")) {
+        // Daily returns real Claude & GPT quota (50%), omitting Gemini -> triggers cloudcode-pa fallback
+        if (body.url.startsWith("https://daily-cloudcode-pa.googleapis.com/")) {
           res.writeHead(200, { "Content-Type": "application/json" });
           res.end(
             JSON.stringify({
@@ -112,7 +113,8 @@ describe("Wave 6 live-audit fixes (PRD v1.3)", () => {
           return;
         }
 
-        if (body.url.startsWith("https://daily-cloudcode-pa.googleapis.com/")) {
+        // cloudcode-pa returns Gemini Models + unmetered 1.0 placeholder for Claude & GPT
+        if (body.url.startsWith("https://cloudcode-pa.googleapis.com/")) {
           res.writeHead(200, { "Content-Type": "application/json" });
           res.end(
             JSON.stringify({
@@ -129,7 +131,7 @@ describe("Wave 6 live-audit fixes (PRD v1.3)", () => {
                   {
                     displayName: "Claude and GPT models",
                     buckets: [
-                      { remainingFraction: 0.25, resetTime: reset7dClaude },
+                      { remainingFraction: 1.0, resetTime: fakePlaceholderReset },
                     ],
                   },
                 ],
@@ -162,11 +164,11 @@ describe("Wave 6 live-audit fixes (PRD v1.3)", () => {
       assert.equal(apiCalls.length, 2);
       assert.equal(
         apiCalls[0]?.url,
-        "https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary",
+        "https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary",
       );
       assert.equal(
         apiCalls[1]?.url,
-        "https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary",
+        "https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary",
       );
       assert.equal(apiCalls[0]?.header?.["User-Agent"], "antigravity/hub/2.23.0 darwin/arm64");
       assert.equal(apiCalls[1]?.header?.["User-Agent"], "antigravity/hub/2.23.0 darwin/arm64");
@@ -177,7 +179,7 @@ describe("Wave 6 live-audit fixes (PRD v1.3)", () => {
       assert.ok(claudePool, "Claude & GPT pool must exist");
       assert.equal(geminiPool.modelGroupLabel, "Gemini Models");
       assert.equal(claudePool.modelGroupLabel, "Claude & GPT");
-      // Prod 50% wins over daily 25% for Claude and GPT models
+      // Daily real 50% MUST win over cloudcode-pa 1.0 placeholder for Claude and GPT models
       assert.equal(claudePool.accounts[0]?.effectiveRemainingPct, 50);
       assert.equal(geminiPool.accounts[0]?.effectiveRemainingPct, 86);
 

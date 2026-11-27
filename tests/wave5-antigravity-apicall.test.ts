@@ -176,13 +176,13 @@ describe("Wave 5: CLIProxyAPI v8.1.2 Antigravity api-call & recent_requests", ()
         "Must NEVER call /v0/management/usage-queue",
       );
 
-      // Both prod responses already returned Gemini + Claude, so daily fallback must not be called
+      // Both daily responses already returned Gemini + Claude, so cloudcode-pa fallback must not be called
       assert.equal(apiCallPayloads.length, 2);
       for (const payload of apiCallPayloads) {
         assert.equal(payload.method, "POST");
         assert.equal(
           payload.url,
-          "https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary",
+          "https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary",
         );
         assert.deepEqual(payload.header, {
           Authorization: "Bearer $TOKEN$",
@@ -232,8 +232,8 @@ describe("Wave 5: CLIProxyAPI v8.1.2 Antigravity api-call & recent_requests", ()
     }
   });
 
-  it("queries cloudcode-pa.googleapis.com FIRST, falls back to daily-cloudcode-pa.googleapis.com when needed, and merges groups by displayName with prod precedence", async () => {
-    const tmp = makeTempDir("qvane-w5-ag-prod-daily-merge-");
+  it("queries daily-cloudcode-pa.googleapis.com FIRST, falls back to cloudcode-pa.googleapis.com when needed, and merges groups by displayName with daily precedence", async () => {
+    const tmp = makeTempDir("qvane-w5-ag-daily-prod-merge-");
     const nowMs = Date.parse("2026-11-27T12:00:00.000Z");
     const reset5h = new Date(nowMs + 4 * 3600 * 1000).toISOString();
 
@@ -245,9 +245,9 @@ describe("Wave 5: CLIProxyAPI v8.1.2 Antigravity api-call & recent_requests", ()
         res.end(
           JSON.stringify({
             files: [
-              // Account A: prod returns ONLY Gemini, daily returns overlapping Gemini (lower) + Claude / GPT
+              // Account A: daily returns ONLY Claude / GPT (real 58%), cloudcode-pa returns 1.0 placeholder + Gemini
               { auth_index: "acct-merge", provider: "antigravity", email: "merge@gmail.com" },
-              // Account B: prod returns 404, daily returns both Gemini + Claude
+              // Account B: daily returns 404, cloudcode-pa fallback returns both Gemini + Claude
               { auth_index: "acct-fallback", provider: "antigravity", email: "fall@gmail.com" },
             ],
           }),
@@ -273,6 +273,23 @@ describe("Wave 5: CLIProxyAPI v8.1.2 Antigravity api-call & recent_requests", ()
 
         res.writeHead(200, { "Content-Type": "application/json" });
 
+        if (key === "acct-merge" && isDaily) {
+          res.end(
+            JSON.stringify({
+              status_code: 200,
+              body: JSON.stringify({
+                groups: [
+                  {
+                    displayName: "Claude / GPT",
+                    buckets: [{ window: "5h", remainingFraction: 0.58, resetTime: reset5h }],
+                  },
+                ],
+              }),
+            }),
+          );
+          return;
+        }
+
         if (key === "acct-merge" && isProd) {
           res.end(
             JSON.stringify({
@@ -283,46 +300,29 @@ describe("Wave 5: CLIProxyAPI v8.1.2 Antigravity api-call & recent_requests", ()
                     displayName: "Gemini",
                     buckets: [{ window: "5h", remainingFraction: 0.9, resetTime: reset5h }],
                   },
-                ],
-              }),
-            }),
-          );
-          return;
-        }
-
-        if (key === "acct-merge" && isDaily) {
-          res.end(
-            JSON.stringify({
-              status_code: 200,
-              body: JSON.stringify({
-                groups: [
                   {
-                    // Duplicate displayName — production 90% must win over daily 40%
-                    displayName: "Gemini",
-                    buckets: [{ window: "5h", remainingFraction: 0.4, resetTime: reset5h }],
-                  },
-                  {
+                    // Duplicate displayName — daily real 58% must win over cloudcode-pa 1.0 placeholder
                     displayName: "Claude / GPT",
-                    buckets: [{ window: "5h", remainingFraction: 0.65, resetTime: reset5h }],
+                    buckets: [{ window: "5h", remainingFraction: 1.0, resetTime: reset5h }],
                   },
                 ],
               }),
-            }),
-          );
-          return;
-        }
-
-        if (key === "acct-fallback" && isProd) {
-          res.end(
-            JSON.stringify({
-              status_code: 404,
-              body: JSON.stringify({ error: "not found on prod" }),
             }),
           );
           return;
         }
 
         if (key === "acct-fallback" && isDaily) {
+          res.end(
+            JSON.stringify({
+              status_code: 404,
+              body: JSON.stringify({ error: "not found on daily" }),
+            }),
+          );
+          return;
+        }
+
+        if (key === "acct-fallback" && isProd) {
           res.end(
             JSON.stringify({
               status_code: 200,
@@ -365,10 +365,10 @@ describe("Wave 5: CLIProxyAPI v8.1.2 Antigravity api-call & recent_requests", ()
         now: () => nowMs,
       });
 
-      // Production MUST be queried FIRST, daily SECOND for both accounts
+      // daily-cloudcode-pa MUST be queried FIRST, cloudcode-pa SECOND for both accounts
       const expectedOrder = [
-        "https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary",
         "https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary",
+        "https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary",
       ];
       assert.deepEqual(urlsByAccount.get("acct-merge"), expectedOrder);
       assert.deepEqual(urlsByAccount.get("acct-fallback"), expectedOrder);
@@ -382,13 +382,13 @@ describe("Wave 5: CLIProxyAPI v8.1.2 Antigravity api-call & recent_requests", ()
       assert.equal(geminiPool.healthyAccounts, 2);
       assert.equal(claudePool.healthyAccounts, 2);
 
-      // Prod 90% won for acct-merge Gemini, and daily 65% merged in for acct-merge Claude / GPT
+      // Daily real 58% won over cloudcode-pa 1.0 placeholder for acct-merge Claude / GPT, and Gemini merged in
       const mergeGemini = geminiPool.accounts.find((a) => a.id.endsWith(":acct-merge"));
       const mergeClaude = claudePool.accounts.find((a) => a.id.endsWith(":acct-merge"));
       assert.equal(mergeGemini?.effectiveRemainingPct, 90);
-      assert.equal(mergeClaude?.effectiveRemainingPct, 65);
+      assert.equal(mergeClaude?.effectiveRemainingPct, 58);
 
-      // Fallback account recovered from prod 404 via daily 200
+      // Fallback account recovered from daily 404 via cloudcode-pa 200
       const fallGemini = geminiPool.accounts.find((a) => a.id.endsWith(":acct-fallback"));
       const fallClaude = claudePool.accounts.find((a) => a.id.endsWith(":acct-fallback"));
       assert.equal(fallGemini?.effectiveRemainingPct, 80);

@@ -553,9 +553,9 @@ describe("Wave 7 v1.0.0 Flagship Polish", () => {
     assert.ok(html.includes("Gemini Pool"), "Missing Gemini Pool macro KPI label");
     assert.ok(html.includes("Claude & GPT Pool"), "Missing Claude & GPT Pool macro KPI label");
 
-    // Quick filter pills (All | Live | Low/Dead)
+    // Quick filter pills (All | Recent | Low/Dead)
     assert.ok(html.includes('data-f="all"') && html.includes(">All<"));
-    assert.ok(html.includes('data-f="live"') && html.includes(">Live<"));
+    assert.ok(html.includes('data-f="live"') && html.includes(">Recent<"));
     assert.ok(html.includes('data-f="low"') && html.includes(">Low/Dead<"));
 
     // One-tap Copy button copying shortText

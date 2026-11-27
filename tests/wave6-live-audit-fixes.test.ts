@@ -397,11 +397,11 @@ describe("Wave 6 live-audit fixes (PRD v1.3)", () => {
         "Must NEVER call /v0/management/usage-queue",
       );
 
-      // Verify card rendering includes Routing, LIVE (12 req/10m), burn delta, and cooldown (on snap1)
+      // Verify card rendering includes Routing, RECENT (12 req/10m), burn delta omitted, and cooldown (on snap1)
       const card1 = renderDefault(snap1, { columns: 88, nowMs: Date.parse("2026-11-27T18:00:00.000Z") });
       assert.match(card1, /Routing: round-robin \(sticky 1h\)/);
-      assert.match(card1, /LIVE \(12 req\/10m\)/);
-      assert.match(card1, /LIVE \(7 req\/10m\)/);
+      assert.match(card1, /RECENT \(12 req\/10m\)/);
+      assert.match(card1, /RECENT \(7 req\/10m\)/);
       assert.match(card1, /⏳ Cooldown: gemini-4-neon \(18m\)/);
 
       const card2 = renderDefault(snap2, { columns: 88, nowMs: currentNowMs });

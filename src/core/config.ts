@@ -218,6 +218,7 @@ export function loadConfig(options?: {
   let cooldownSeconds = base.cooldownSeconds;
   let warnThresholdPct = base.warnThresholdPct;
   let serveReadOnlyToken = base.serveReadOnlyToken;
+  let liveStatusUrl = base.liveStatusUrl;
 
   if (parsed) {
     cooldownSeconds = enforceCooldownFloor(parsed.cooldownSeconds);
@@ -225,11 +226,48 @@ export function loadConfig(options?: {
     if (typeof parsed.serveReadOnlyToken === "string" && parsed.serveReadOnlyToken.trim() !== "") {
       serveReadOnlyToken = parsed.serveReadOnlyToken.trim();
     }
+    if (typeof parsed.liveStatusUrl === "string" && parsed.liveStatusUrl.trim() !== "") {
+      liveStatusUrl = parsed.liveStatusUrl.trim();
+    }
 
-    const src = parsed.sources;
-    if (src && typeof src === "object") {
-      if (Array.isArray(src.cliproxyapi)) {
-        cliproxyapi = src.cliproxyapi
+    const src = parsed.sources as unknown;
+    if (Array.isArray(src)) {
+      const cpaItems: CliProxyApiSourceConfig[] = [];
+      for (let idx = 0; idx < src.length; idx++) {
+        const entry = src[idx];
+        if (typeof entry !== "object" || entry === null || Array.isArray(entry)) {
+          continue;
+        }
+        const rec = entry as Record<string, unknown>;
+        const kind = typeof rec.kind === "string" ? rec.kind.trim().toLowerCase() : "";
+        const rawUrl =
+          typeof rec.url === "string"
+            ? rec.url.trim()
+            : typeof rec.baseUrl === "string"
+              ? rec.baseUrl.trim()
+              : "";
+        if ((kind === "cliproxyapi" || kind === "") && rawUrl !== "") {
+          cpaItems.push({
+            id:
+              typeof rec.id === "string" && rec.id.trim() !== ""
+                ? rec.id.trim()
+                : `cpa-${cpaItems.length + 1}`,
+            url: rawUrl.replace(/\/+$/, ""),
+            managementKey:
+              typeof rec.managementKey === "string" && rec.managementKey.trim() !== ""
+                ? rec.managementKey.trim()
+                : undefined,
+            enabled: rec.enabled !== false,
+          });
+        }
+      }
+      if (cpaItems.length > 0) {
+        cliproxyapi = cpaItems;
+      }
+    } else if (src && typeof src === "object") {
+      const srcObj = src as QvaneConfig["sources"];
+      if (Array.isArray(srcObj.cliproxyapi)) {
+        cliproxyapi = srcObj.cliproxyapi
           .filter(
             (item): item is CliProxyApiSourceConfig =>
               typeof item === "object" &&
@@ -245,27 +283,27 @@ export function loadConfig(options?: {
           }));
       }
 
-      if (src.openrouter && typeof src.openrouter === "object") {
+      if (srcObj.openrouter && typeof srcObj.openrouter === "object") {
         openrouter = {
-          id: src.openrouter.id?.trim() || "openrouter",
-          apiKey: src.openrouter.apiKey?.trim() || undefined,
-          baseUrl: (src.openrouter.baseUrl?.trim() || DEFAULT_OPENROUTER_URL).replace(
+          id: srcObj.openrouter.id?.trim() || "openrouter",
+          apiKey: srcObj.openrouter.apiKey?.trim() || undefined,
+          baseUrl: (srcObj.openrouter.baseUrl?.trim() || DEFAULT_OPENROUTER_URL).replace(
             /\/+$/,
             "",
           ),
-          enabled: src.openrouter.enabled !== false,
+          enabled: srcObj.openrouter.enabled !== false,
         };
       }
 
-      if (src.deepseek && typeof src.deepseek === "object") {
+      if (srcObj.deepseek && typeof srcObj.deepseek === "object") {
         deepseek = {
-          id: src.deepseek.id?.trim() || "deepseek",
-          apiKey: src.deepseek.apiKey?.trim() || undefined,
-          baseUrl: (src.deepseek.baseUrl?.trim() || DEFAULT_DEEPSEEK_URL).replace(
+          id: srcObj.deepseek.id?.trim() || "deepseek",
+          apiKey: srcObj.deepseek.apiKey?.trim() || undefined,
+          baseUrl: (srcObj.deepseek.baseUrl?.trim() || DEFAULT_DEEPSEEK_URL).replace(
             /\/+$/,
             "",
           ),
-          enabled: src.deepseek.enabled !== false,
+          enabled: srcObj.deepseek.enabled !== false,
         };
       }
     }
@@ -341,11 +379,17 @@ export function loadConfig(options?: {
     serveReadOnlyToken = envServeToken;
   }
 
+  const envLiveStatusUrl = env.QVANE_LIVE_STATUS_URL?.trim();
+  if (envLiveStatusUrl) {
+    liveStatusUrl = envLiveStatusUrl;
+  }
+
   return {
     configVersion: CONFIG_VERSION,
     cooldownSeconds: enforceCooldownFloor(cooldownSeconds),
     warnThresholdPct: normalizeWarnThreshold(warnThresholdPct),
     ...(serveReadOnlyToken ? { serveReadOnlyToken } : {}),
+    ...(liveStatusUrl ? { liveStatusUrl } : {}),
     sources: {
       cliproxyapi,
       ...(openrouter ? { openrouter } : {}),

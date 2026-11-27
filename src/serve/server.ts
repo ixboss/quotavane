@@ -1,7 +1,7 @@
 import * as crypto from "node:crypto";
 import * as http from "node:http";
 import type { AddressInfo } from "node:net";
-import { readCache } from "../core/cache.js";
+import { isWithinCooldown, readCache } from "../core/cache.js";
 import {
   collectSecrets,
   createSecretRedactor,
@@ -12,6 +12,7 @@ import { getQuotaSnapshot } from "../core/engine.js";
 import {
   DEFAULT_SERVE_HOST,
   DEFAULT_SERVE_PORT,
+  type LiveInFlightItem,
   type QuotaSnapshot,
   type QuotaSource,
   type QvaneConfig,
@@ -24,6 +25,7 @@ export interface ServeOptions {
   allowLan?: boolean;
   allowReveal?: boolean;
   token?: string;
+  liveStatusUrl?: string;
   config?: QvaneConfig;
   configFile?: string;
   cacheFile?: string;
@@ -49,6 +51,73 @@ const MAX_TRACKED_IPS = 1024;
 const DEFAULT_MAX_AUTH_FAILURES = 10;
 const DEFAULT_AUTH_WINDOW_MS = 60_000;
 const MAX_REQUEST_BODY_BYTES = 4096;
+const LIVE_STATUS_TIMEOUT_MS = 800;
+
+export function isLocalLiveStatusUrl(rawUrl: string | undefined): boolean {
+  if (!rawUrl || rawUrl.trim() === "") {
+    return false;
+  }
+  try {
+    const parsed = new URL(rawUrl.trim());
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return false;
+    }
+    return isLoopbackHost(parsed.hostname);
+  } catch {
+    return false;
+  }
+}
+
+export async function fetchLiveInFlight(
+  rawUrl: string | undefined,
+  fetchImpl: typeof fetch = globalThis.fetch,
+): Promise<LiveInFlightItem[] | undefined> {
+  if (!isLocalLiveStatusUrl(rawUrl)) {
+    return undefined;
+  }
+  try {
+    const res = await fetchImpl(rawUrl!.trim(), {
+      method: "GET",
+      headers: { Accept: "application/json" },
+      signal: AbortSignal.timeout(LIVE_STATUS_TIMEOUT_MS),
+    });
+    if (!res.ok) {
+      return undefined;
+    }
+    const payload = (await res.json()) as unknown;
+    if (typeof payload !== "object" || payload === null || Array.isArray(payload)) {
+      return undefined;
+    }
+    const rawList = (payload as Record<string, unknown>).inFlight;
+    if (!Array.isArray(rawList)) {
+      return undefined;
+    }
+    const items: LiveInFlightItem[] = [];
+    for (const item of rawList) {
+      if (typeof item !== "object" || item === null || Array.isArray(item)) {
+        continue;
+      }
+      const rec = item as Record<string, unknown>;
+      if (typeof rec.model !== "string" || rec.model.trim() === "") {
+        continue;
+      }
+      const normalized: LiveInFlightItem = { model: rec.model.trim() };
+      if (typeof rec.combo === "string" && rec.combo.trim() !== "") {
+        normalized.combo = rec.combo.trim();
+      }
+      if (
+        (typeof rec.startedAt === "string" && rec.startedAt.trim() !== "") ||
+        (typeof rec.startedAt === "number" && Number.isFinite(rec.startedAt))
+      ) {
+        normalized.startedAt = rec.startedAt;
+      }
+      items.push(normalized);
+    }
+    return items;
+  } catch {
+    return undefined;
+  }
+}
 
 export function isLoopbackHost(host: string): boolean {
   const normalized = host.trim().toLowerCase();
@@ -225,6 +294,16 @@ export async function startServeServer(
     config.serveReadOnlyToken ??
     ""
   ).trim();
+  const rawLiveStatusUrl = (
+    options?.liveStatusUrl ??
+    env.QVANE_LIVE_STATUS_URL ??
+    config.liveStatusUrl ??
+    ""
+  ).trim();
+  const liveStatusUrl = isLocalLiveStatusUrl(rawLiveStatusUrl)
+    ? rawLiveStatusUrl
+    : undefined;
+  const fetchImpl = options?.fetchImpl ?? globalThis.fetch;
 
   if (!serveToken) {
     throw new Error(
@@ -289,8 +368,15 @@ export async function startServeServer(
         return;
       }
 
-      if (pathname === "/api/summary.json" || pathname === "/api/refresh") {
-        if (pathname === "/api/summary.json" && method !== "GET") {
+      if (
+        pathname === "/api/summary.json" ||
+        pathname === "/api/refresh" ||
+        pathname === "/api/live.json"
+      ) {
+        if (
+          (pathname === "/api/summary.json" || pathname === "/api/live.json") &&
+          method !== "GET"
+        ) {
           sendJson(res, 405, { error: "Method Not Allowed" }, { Allow: "GET" });
           return;
         }
@@ -327,6 +413,15 @@ export async function startServeServer(
           return;
         }
 
+        if (pathname === "/api/live.json") {
+          const inFlight = await fetchLiveInFlight(liveStatusUrl, fetchImpl);
+          sendJson(res, 200, {
+            configured: Boolean(liveStatusUrl),
+            inFlight: inFlight ?? [],
+          });
+          return;
+        }
+
         if (method === "POST") {
           await drainRequestBody(req);
         }
@@ -336,19 +431,38 @@ export async function startServeServer(
           const wantReveal =
             allowReveal && (revealParam === "1" || revealParam === "true");
 
-          const snapshot = await getQuotaSnapshot({
-            config,
-            configFile,
-            cacheFile,
-            lockFile,
-            env,
-            sources: options?.sources,
-            // Cooldown-aware: respects local cooldown AND never bypasses server Retry-After
-            refresh: false,
-            reveal: pathname === "/api/summary.json" ? wantReveal : false,
-            now,
-            fetchImpl: options?.fetchImpl,
-          });
+          // POST /api/refresh allows live refresh ONLY when outside local cooldown window;
+          // never bypasses local cooldownSeconds floor or active server Retry-After.
+          let allowLiveRefresh = false;
+          if (pathname === "/api/refresh") {
+            const preCache = readCache(cacheFile);
+            const inLocalCooldown =
+              preCache.snapshot !== null &&
+              isWithinCooldown(preCache.snapshot, config.cooldownSeconds, now());
+            allowLiveRefresh = !inLocalCooldown;
+          }
+
+          const [snapshot, liveInFlight] = await Promise.all([
+            getQuotaSnapshot({
+              config,
+              configFile,
+              cacheFile,
+              lockFile,
+              env,
+              sources: options?.sources,
+              refresh: allowLiveRefresh,
+              reveal: pathname === "/api/summary.json" ? wantReveal : false,
+              now,
+              fetchImpl,
+            }),
+            fetchLiveInFlight(liveStatusUrl, fetchImpl),
+          ]);
+
+          const enrichedSnapshot: QuotaSnapshot = {
+            ...snapshot,
+            ...(liveStatusUrl ? { liveStatusEnabled: true } : {}),
+            ...(liveInFlight !== undefined ? { liveInFlight } : {}),
+          };
 
           const cooldownRemaining = computeCooldownRemainingSec(
             snapshot,
@@ -357,7 +471,7 @@ export async function startServeServer(
             now(),
           );
 
-          sendJson(res, 200, snapshot, {
+          sendJson(res, 200, enrichedSnapshot, {
             "X-Qvane-Cooldown-Seconds": String(config.cooldownSeconds),
             "X-Qvane-Cooldown-Remaining": String(cooldownRemaining),
           });

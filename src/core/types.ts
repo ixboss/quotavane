@@ -157,6 +157,12 @@ export interface QuotaPool {
   accounts: AccountQuota[];
 }
 
+export interface LiveInFlightItem {
+  model: string;
+  combo?: string;
+  startedAt?: string | number;
+}
+
 export interface QuotaSnapshot {
   schemaVersion: typeof SCHEMA_VERSION;
   generatedAt: string;
@@ -166,6 +172,8 @@ export interface QuotaSnapshot {
   health: HealthLevel;
   activeUsage?: ActiveUsage | null;
   routing?: RoutingInfo;
+  liveInFlight?: LiveInFlightItem[];
+  liveStatusEnabled?: boolean;
   pools: QuotaPool[];
   errors: SourceError[];
   shortText: string;
@@ -227,6 +235,7 @@ export interface QvaneConfig {
   cooldownSeconds: number;
   warnThresholdPct: number;
   serveReadOnlyToken?: string;
+  liveStatusUrl?: string;
   sources: {
     cliproxyapi: CliProxyApiSourceConfig[];
     openrouter?: OpenRouterSourceConfig;

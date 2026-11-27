@@ -574,7 +574,7 @@ describe("Wave 3 (PRD v1.2 Hardening)", () => {
     const wide = renderDefault(snap, { columns: 100, nowMs });
     assert.match(wide, /Active: gemini-2\.5-pro \(a\*\*\*@gmail\.com\)/);
     assert.match(wide, /Pool Avg: Gemini 78%/);
-    assert.match(wide, /▶ a\*\*\*@gmail\.com\s+LIVE\s+● OK/);
+    assert.match(wide, /▶ a\*\*\*@gmail\.com\s+RECENT 10m\s+● OK/);
     assert.match(wide, /78%/);
     assert.match(wide, /84%/);
 
@@ -593,7 +593,7 @@ describe("Wave 3 (PRD v1.2 Hardening)", () => {
 
     // --all per-account 7d/5h split + draining marker
     const allWide = renderAll(snap, { columns: 100, nowMs });
-    assert.match(allWide, /▶ a\*\*\*@gmail\.com\s+LIVE\s+● OK/);
+    assert.match(allWide, /▶ a\*\*\*@gmail\.com\s+RECENT 10m\s+● OK/);
     assert.match(allWide, /7d\s+.*84%.*5h\s+.*78%/);
 
     // Mini-PWA HTML < 15 KB raw + gzipped, zero SW, macro strip + dual-track horizontal bars

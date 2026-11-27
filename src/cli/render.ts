@@ -754,8 +754,8 @@ function renderAccountCardsView(
       const prefix = card.isActiveDraining ? st.cyan(prefixPlain) : "";
       const liveTagPlain = card.isActiveDraining
         ? card.recentRequests10m && card.recentRequests10m > 0
-          ? ` LIVE(${card.recentRequests10m})`
-          : " LIVE"
+          ? ` RECENT(${card.recentRequests10m})`
+          : " RECENT"
         : "";
       const liveTag = liveTagPlain ? st.cyan(liveTagPlain) : "";
       const stGlyphPlain = ` ${statusGlyph(card.status, g)}`;
@@ -896,9 +896,9 @@ function renderAccountCardsView(
           detailed && card.recentRequests1h && card.recentRequests1h > card.recentRequests10m
             ? `, ${card.recentRequests1h}/1h`
             : "";
-        liveBadge = `  ${st.cyan(`LIVE (${card.recentRequests10m} req/10m${h1Part})`)}`;
+        liveBadge = `  ${st.cyan(`RECENT (${card.recentRequests10m} req/10m${h1Part})`)}`;
       } else {
-        liveBadge = `  ${st.cyan("LIVE")}`;
+        liveBadge = `  ${st.cyan("RECENT 10m")}`;
       }
     } else if (detailed && card.recentRequests1h && card.recentRequests1h > 0) {
       liveBadge = `  ${st.dim(`(${card.recentRequests1h} req/1h)`)}`;

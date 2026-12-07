@@ -1,0 +1,25 @@
+{
+  "slug": "quotavane",
+  "title": "QuotaVane",
+  "tagline": "Zero-dependency, read-only multi-provider AI quota monitor for terminals, OpenCode 2, Claude Code, and iPhone.",
+  "installCmd": "npm i -g github:ixboss/quotavane",
+  "homepage": "https://ixboss.vercel.app/?project=quotavane",
+  "repoUrl": "https://github.com/ixboss/quotavane",
+  "liveUrl": "https://ixboss.vercel.app/?project=quotavane",
+  "category": "Developer CLI & Mini-PWA",
+  "badge": "Open Source · MIT",
+  "subtitle": "Zero-Dep, Zero-Ban AI Quota Companion",
+  "summary": "A zero-dependency, 100% read-only multi-provider AI quota monitor for CLIProxyAPI v8+, OpenRouter, and DeepSeek — featuring bottleneck-first pool views, a native OpenCode 2 /quota plugin, <30ms Claude Code statusline, and an installable <=16 KB OLED Mini-PWA.",
+  "bullets": [
+    "Zero runtime npm dependencies, zero Docker/DB, pure Node.js >= 22 ESM",
+    "100% read-only with anti-ban circuit breakers, 1-strike auth latch, and 0600 config",
+    "Installable <=16 KB OLED Mini-PWA with 0 Service Worker and timingSafeEqual bearer auth"
+  ],
+  "tags": [
+    "TypeScript",
+    "Node.js >= 22",
+    "Zero Dependencies",
+    "CLI",
+    "OLED Mini-PWA"
+  ]
+}

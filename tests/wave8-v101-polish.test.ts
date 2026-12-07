@@ -326,9 +326,9 @@ describe("Wave 8 (V1.0.1 Mini-PWA & Live In-Flight Polish)", () => {
     assert.ok(rawBytes < 15 * 1024, `Mini-PWA raw HTML exceeded 15 KB: ${rawBytes} B`);
     assert.ok(gzipBytes < 15 * 1024, `Mini-PWA gzip HTML exceeded 15 KB: ${gzipBytes} B`);
 
-    // Dynamic Island top clearance + nowrap topbar buttons
-    assert.ok(html.includes("calc(env(safe-area-inset-top) + 10px)"));
-    assert.ok(html.includes("env(safe-area-inset-bottom)"));
+    // Dynamic Island top clearance + home-indicator bottom clearance + nowrap topbar buttons
+    assert.ok(html.includes("calc(env(safe-area-inset-top) + 24px)"));
+    assert.ok(html.includes("calc(env(safe-area-inset-bottom) + 28px)"));
     assert.ok(html.includes("white-space:nowrap"));
 
     // Static KPI strip directly below topbar and ABOVE Multi-Stream LIVE panel (zero layout shift)

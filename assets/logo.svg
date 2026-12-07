@@ -1,0 +1,43 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="QuotaVane logo">
+  <defs>
+    <linearGradient id="qv-grad" x1="16" y1="16" x2="112" y2="112" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#00E5FF"/>
+      <stop offset="100%" stop-color="#8B5CF6"/>
+    </linearGradient>
+    <linearGradient id="qv-border" x1="0" y1="0" x2="128" y2="128" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#00E5FF" stop-opacity="0.45"/>
+      <stop offset="50%" stop-color="#1E293B" stop-opacity="0.6"/>
+      <stop offset="100%" stop-color="#8B5CF6" stop-opacity="0.45"/>
+    </linearGradient>
+    <radialGradient id="qv-glow" cx="50%" cy="45%" r="55%">
+      <stop offset="0%" stop-color="#00E5FF" stop-opacity="0.16"/>
+      <stop offset="65%" stop-color="#8B5CF6" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#05070B" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+
+  <rect x="2" y="2" width="124" height="124" rx="28" fill="#05070B" stroke="url(#qv-border)" stroke-width="2"/>
+  <rect x="4" y="4" width="120" height="120" rx="26" fill="url(#qv-glow)"/>
+
+  <!-- Gauge track -->
+  <circle cx="64" cy="64" r="38" fill="none" stroke="#161E2E" stroke-width="10"/>
+
+  <!-- Precision tick marks -->
+  <g stroke="#334155" stroke-width="2" stroke-linecap="round">
+    <line x1="64" y1="18" x2="64" y2="23"/>
+    <line x1="110" y1="64" x2="105" y2="64"/>
+    <line x1="64" y1="110" x2="64" y2="105"/>
+    <line x1="18" y1="64" x2="23" y2="64"/>
+  </g>
+
+  <!-- Active quota headroom arc (255 deg sweep) -->
+  <path d="M 37.1 90.9 A 38 38 0 1 1 97.6 46.2" fill="none" stroke="url(#qv-grad)" stroke-width="10" stroke-linecap="round"/>
+
+  <!-- Geometric compass vane needle -->
+  <polygon points="64,56 91,37 72,64 64,64" fill="#00E5FF"/>
+  <polygon points="64,72 45,83 56,64 64,64" fill="#8B5CF6" opacity="0.85"/>
+
+  <!-- Center pivot -->
+  <circle cx="64" cy="64" r="8" fill="#05070B" stroke="url(#qv-grad)" stroke-width="3.5"/>
+  <circle cx="64" cy="64" r="3" fill="#00E5FF"/>
+</svg>
